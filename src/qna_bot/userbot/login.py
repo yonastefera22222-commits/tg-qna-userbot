@@ -71,7 +71,6 @@ from telethon.tl.functions.account import (
     VerifyEmailRequest,
 )
 from telethon.tl.functions.auth import ResendCodeRequest
-from telethon.tl.types import CodeSettings
 from telethon.tl.types import auth as auth_types
 
 logger = logging.getLogger(__name__)
@@ -829,37 +828,29 @@ def translate_signin_error(exc: Exception) -> LoginResult:
 # Shared client factory
 # ---------------------------------------------------------------------------
 
-
-def code_settings() -> CodeSettings | None:
-    """The delivery channels to permit when asking Telegram for a login code.
-
-    Telethon calls ``auth.sendCode`` with a bare ``CodeSettings()``, whose every
-    flag is ``None`` - and an unset TL flag means "not allowed". So the bot was
-    literally telling Telegram not to use the SMS/FlashCall/Firebase channels,
-    then wondering why no code arrived.
-
-    ``allow_app_hash`` is the one that matters most here. Telethon computes the
-    ``api_id``/``api_hash`` application hash and sends it with ``auth.sendCode``
-    only when this flag is set; Telegram's anti-spam uses that hash to recognise a
-    known third-party application rather than treating every login as an
-    unrecognised client and silently dropping the code. Leaving it unset is a real,
-    reproducible difference between this bot and a well-behaved client.
-
-    Everything else is sent as an explicit ``False`` rather than ``None`` so the
-    request states a decision instead of omitting one.
-    """
-    try:
-        return CodeSettings(
-            allow_flashcall=False,
-            current_number=False,
-            allow_app_hash=True,
-            allow_missed_call=False,
-            allow_firebase=True,
-            unknown_number=False,
-        )
-    except Exception as exc:  # pragma: no cover - older Telethon builds
-        logger.warning("Could not build CodeSettings (%s); using the default", exc)
-        return None
+#: Why there is no hand-built ``auth.sendCode`` here.
+#:
+#: A ``CodeSettings`` block used to live at this spot with a long story about
+#: telling Telegram which delivery channels to allow. It was never passed to
+#: Telethon (nothing called it), and its premise was wrong anyway:
+#:
+#: * ``allow_app_hash`` is the **Android SMS-Retriever** flag (a token inside the
+#:   SMS so Google Play services can read it). TDLib wires it to
+#:   ``allow_sms_retriever_api_`` in TDLib's ``SendCodeHelper.cpp``.
+#: * ``allow_firebase`` only means "this device can receive a Firebase push";
+#:   Telethon has no such receiver, and neither does the owner's inbox.
+#: * ``current_number`` is documented as "pass true if the phone number is used on
+#:   the current device" and is **ignored unless ``allow_flashcall`` is set** - it
+#:   has nothing to do with choosing the in-app channel.
+#:
+#: The reference implementations agree: Telegram Desktop sends ``codeSettings``
+#: with every one of those flags unset, and that is exactly what Telethon's own
+#: ``send_code_request`` builds. Telegram, not the client, picks the channel; the
+#: client's only real lever is asking it to resend, which ``resend_code`` does.
+#:
+#: So the wire format stays the one that is known to deliver (``PR #49``), and the
+#: work is spent where a failure is actually recoverable: reading the answer
+#: honestly and getting the owner onto a channel that works.
 
 
 #: The identity this userbot signs in with. Every one of these values is visible in
@@ -973,7 +964,7 @@ class PhoneLoginSession:
         self._save_session = save
 
     def _store_session(self, client: TelegramClient | None) -> None:
-        save, self._save_session = self._save_session, self._save_session
+        save = self._save_session
         if save is None:
             return
         value: str | None = None
@@ -1603,7 +1594,15 @@ class PhoneLoginSession:
         expected = pending.code_length
         if not digits:
             return LoginResult(LoginStatus.ERROR, "Please enter the code digits first.")
-        if expected and len(digits) != expected:
+        if expected and expected >= 4 and len(digits) < expected:
+            # Only a *shortfall* is caught here. Telegram's codes are normally 5
+            # digits but 4- and 6-digit ones exist, and a channel swap (app -> SMS
+            # on Resend) can leave a length from the previous answer behind.
+            # Refusing a plausible code locally, before Telegram ever sees it, is
+            # indistinguishable from "the code does not work" - so anything longer
+            # than announced is passed through and Telegram decides. A
+            # ``SentCodeTypeFlashCall`` answer has no length at all, which is what
+            # the ``>= 4`` guard excludes.
             return LoginResult(
                 LoginStatus.ERROR,
                 f"The code should be <b>{expected} digits</b>, but {len(digits)} were entered. "
