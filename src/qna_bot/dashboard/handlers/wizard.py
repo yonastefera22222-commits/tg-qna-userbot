@@ -14,6 +14,11 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 from ...ai.providers import PROVIDERS, fetch_live_models
 from ...userbot.login import CodeDelivery, LoginStatus
+from ...userbot.service_chat import (
+    describe_service_chat,
+    extract_login_code,
+    impostor_warning,
+)
 from ..context import AppContext, safe_delete_message, safe_edit_text
 from ..filters import NotACommand
 from ..keyboards import (
@@ -99,22 +104,29 @@ def _no_sms_will_come(delivery: CodeDelivery | None) -> bool:
 def _no_code_this_attempt_text(phone: str, delivery: CodeDelivery | None) -> str:
     """Explain the in-app channel *without* taking the code keypad away.
 
-    This used to replace the keypad with a full screen of instructions. That was
-    the wrong trade: the keypad is the only place the code can be typed, and a
-    code does sometimes arrive in the Telegram service chat. Losing the keypad
-    looked exactly like "the bot will not let me enter my code".
+    The keypad is the only place the code can be typed — and for this channel the
+    code is not sent to the phone's SMS app at all, it is delivered to Telegram's
+    verified service chat. The instructions therefore name that chat exactly
+    (blue check, +42777) rather than "the Telegram chat", and offer the one paste
+    route that avoids retyping five digits by hand.
     """
     where = delivery.title if delivery is not None else "inside Telegram"
     return (
         "⚠️ <b>Telegram chose the in-app channel for this attempt</b>\n\n"
         f"📞 Number: <code>{html.escape(phone)}</code>\n"
         f"📨 Telegram chose: <b>{html.escape(where)}</b>\n\n"
-        "For this attempt Telegram will not send an SMS or make a call. The code "
-        "goes to the <b>“Telegram” service chat</b> (blue shield \u2713) on the phone "
-        "that already has this number, sometimes as a <b>“Confirm login”</b> prompt.\n\n"
-        "<b>Tap \U0001f504 Resend Code</b> below to ask Telegram for an SMS or a call "
-        "instead, or open the service chat and type the code on the keypad.\n"
-        "<i>If neither works, \U0001f4f7 QR login needs no delivery at all.</i>"
+        "No SMS and no call is sent for this attempt. The code is delivered to "
+        "<b>Telegram's verified service notifications chat</b>:\n\n"
+        f"📲 {describe_service_chat()}\n\n"
+        "The message looks like <code>Login code: 54321. Do not give this code to "
+        "anyone…</code>\n\n"
+        f"{impostor_warning()}\n\n"
+        "<b>No second device?</b> Set <i>Telegram → Settings → Devices → Link Desktop "
+        "Device</i> on the same phone, choose <b>📷 QR Login</b>, then scan it from "
+        "that screen — the code then appears in your chat with this bot and you can "
+        "copy it with one tap.\n\n"
+        "<b>Fastest:</b> tap <b>📋 Paste the code</b> below and paste the whole "
+        "message — the digits are picked out for you."
     )
 
 
@@ -1302,6 +1314,21 @@ async def cb_otp_keypad(callback: CallbackQuery, ctx: AppContext, state: FSMCont
         await _show_no_code_help(callback, ctx, state)
         return
 
+    if action == "paste":
+        await callback.answer()
+        await safe_edit_text(
+            callback,
+            "📋 <b>Paste the message from Telegram</b>\n\n"
+            f"{describe_service_chat()}\n\n"
+            "Copy that message and send it here <b>as it is</b> — the code is picked "
+            "out for you, so there is nothing to retype:\n"
+            "<code>Login code: 54321. Do not give this code to anyone…</code>\n\n"
+            f"{impostor_warning()}\n\n"
+            "<i>You can also just type the digits.</i>",
+            reply_markup=otp_keypad_kb(digits),
+        )
+        return
+
     if action == "resend":
         await safe_edit_text(
             callback,
@@ -1340,9 +1367,22 @@ async def cb_otp_keypad(callback: CallbackQuery, ctx: AppContext, state: FSMCont
 
 @router.message(NotACommand(), WizardStates.waiting_otp)
 async def msg_otp_fallback(message: Message, ctx: AppContext, state: FSMContext) -> None:
-    """Allow spaced text fallback like '1 2 3 4 5' if the user types instead of using keypad."""
+    """Accept the code however it is sent: spaced digits, or the pasted message.
+
+    The in-app channel delivers the code inside a sentence
+    ("Login code: 54321. Do not give this code to anyone…"), so owners copy the
+    whole thing. Rejecting that and demanding five digits is how the right code
+    gets "not recognised", so the message is parsed before the plain fallback.
+    """
     raw = (message.text or "").strip()
     await safe_delete_message(message)
+
+    delivery = ctx.userbot.last_code_delivery
+    extracted = extract_login_code(raw, length=delivery.length if delivery else None)
+    if extracted and not raw.replace(" ", "").isdigit():
+        await _process_otp_submission(message, ctx, state, extracted)
+        return
+
     digits = "".join(ch for ch in raw if ch.isdigit())
     if not digits:
         await message.answer(

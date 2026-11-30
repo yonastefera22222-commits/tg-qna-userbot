@@ -49,6 +49,7 @@ from .login import (
     translate_send_error,
 )
 from .screenshot_race import is_screenshot_request
+from .service_chat import SERVICE_CHAT_USER_ID, extract_login_code
 
 __all__ = ["CodeDelivery", "LoginResult", "LoginStatus", "UserbotManager"]
 
@@ -1092,12 +1093,68 @@ class UserbotManager:
             latency_ms=0,
         )
 
+    async def _relay_service_chat_code(self, event: events.NewMessage.Event) -> None:
+        """Forward a login code from Telegram's verified service chat to the owner.
+
+        Preconditions, all deliberate:
+
+        * the sender is **777000** — Telegram's service-notifications account;
+        * the message is **incoming** (a code the owner sent somewhere is not one);
+        * a login is **in progress**, so nothing is relayed at any other time;
+        * the notification callback exists (the bot is talking to an owner).
+
+        The code is never logged: only its length is. If no digits can be read
+        unambiguously the owner is told the chat has a message, without a guess.
+        """
+        if not self._login.has_pending:
+            return
+        if getattr(event.message, "out", False):
+            return
+        if (event.sender_id or event.chat_id) != SERVICE_CHAT_USER_ID:
+            return
+        notify = self._notify_owner
+        if notify is None:
+            return
+
+        delivery = self._login.pending.delivery if self._login.pending else None
+        code = extract_login_code(event.raw_text or "", length=delivery.length if delivery else None)
+        logger.info(
+            "Service-chat message during login (code found: %s)",
+            f"{len(code)} digits" if code else "no",
+        )
+        if code:
+            from html import escape as _escape
+
+            await notify(
+                "🔐 <b>The login code just arrived in Telegram's service chat</b>\n\n"
+                f"<code>{_escape(code)}</code>\n\n"
+                "Tap the code above to copy it, then paste it into the setup chat with "
+                "📋 <b>Paste the code</b> — that finishes the login.\n\n"
+                "🔒 Never share this code. Telegram never asks for it."
+            )
+        else:
+            await notify(
+                "📨 <b>A message just arrived from Telegram's service chat.</b>\n\n"
+                "It may be the login code, but I could not read the digits with "
+                "confidence, so I will not guess. Open the chat named <b>Telegram</b> "
+                "(blue check ✓, +42777), copy the message, and paste it into the setup "
+                "chat with 📋 <b>Paste the code</b>."
+            )
+
     async def _on_new_message(self, event: events.NewMessage.Event) -> None:
         # Taken before any work at all: the human delay is measured from the
         # moment the message reached us, so a slow path cannot spend the delay
         # twice. This is why a fast path and a 4-second image path now post on
         # the same clock instead of 1.5 s and 5.5 s respectively.
         received_at = time.monotonic()
+
+        # Telegram's verified service chat, relayed into the setup chat.
+        #
+        # This is the one route that works when the owner cannot switch apps on the
+        # phone that is holding the code: the code is read by THIS account's own
+        # session and handed to the bot chat, where one tap copies it. It only
+        # exists while a login is in progress, and the code is never logged.
+        await self._relay_service_chat_code(event)
         if not self._global_enabled:
             self._record(event.chat_id, event.sender_id, event.raw_text, "skip:global_paused")
             return
