@@ -150,6 +150,30 @@ async def _safe_edit_message(target: Message, text: str, reply_markup=None) -> N
             logger.warning("Could not send the login screen at all: %s", second)
 
 
+def _login_method_blurb(ctx: AppContext) -> str:
+    """One line above the login options, saying what this deployment can do.
+
+    The wording has to match reality, because the buttons below it are read
+    literally. Telegram delivers no login code to an app using its own API ID
+    (SMS closed in Feb 2023; the in-app copy is withheld for many accounts since
+    early 2026, Telethon #4730), so "fastest" cannot mean "wait for a code".
+    Without a public URL there is also no one-phone browser page, and pretending
+    otherwise sends the owner looking for a button that never renders.
+    """
+    if getattr(ctx.env, "public_url", None):
+        return (
+            "✅ <b>Fastest: QR / One-Phone Login.</b> Open the login page on this "
+            "phone's browser and tap <b>Approve</b> in Telegram — no code, no SMS, "
+            "and <b>no second phone</b>."
+        )
+    return (
+        "⚠️ <b>No <code>PUBLIC_URL</code> on this deployment</b>, so the one-phone "
+        "login page cannot be offered. QR login then needs a second device to scan "
+        "the code, and a pasted StringSession needs a machine you control. Set the "
+        "public URL to unlock one-phone login."
+    )
+
+
 async def _show_wizard_welcome(target: Message | CallbackQuery, ctx: AppContext, state: FSMContext) -> None:
     await state.clear()
     has_env_creds = bool(ctx.env.tg_api_id and ctx.env.tg_api_hash)
@@ -309,10 +333,11 @@ async def cb_use_env_creds(callback: CallbackQuery, ctx: AppContext, state: FSMC
         callback,
         f"✅ Loaded API ID <code>{ctx.env.tg_api_id}</code> from <code>.env</code>.\n\n"
         "<b>Step 2 / 4 — Connect Your Telegram Account</b>\n\n"
-        "⚡️ <b>Fastest: Instant Login.</b> One tap on the phone that is already "
-        "signed in to Telegram — no SMS, no code to type, and <b>no second phone</b>.\n\n"
+        f"{_login_method_blurb(ctx)}\n\n"
         "Choose how you want to log in:",
-        reply_markup=wizard_login_method_kb(),
+        reply_markup=wizard_login_method_kb(
+            one_phone_qr=bool(getattr(ctx.env, "public_url", None))
+        ),
     )
 
 
@@ -384,10 +409,11 @@ async def msg_api_hash(message: Message, ctx: AppContext, state: FSMContext) -> 
     await message.answer(
         "✅ API credentials saved!\n\n"
         "<b>Step 2 / 4 — Connect Your Telegram Account</b>\n\n"
-        "⚡️ <b>Fastest: Instant Login.</b> One tap on the phone that is already "
-        "signed in to Telegram — no SMS, no code to type, and <b>no second phone</b>.\n\n"
+        f"{_login_method_blurb(ctx)}\n\n"
         "Choose how you want to log in:",
-        reply_markup=wizard_login_method_kb(),
+        reply_markup=wizard_login_method_kb(
+            one_phone_qr=bool(getattr(ctx.env, "public_url", None))
+        ),
     )
 
 
@@ -414,10 +440,11 @@ async def cb_login_method(callback: CallbackQuery, ctx: AppContext, state: FSMCo
     await safe_edit_text(
         callback,
         "<b>Step 2 / 4 — Connect Your Telegram Account</b>\n\n"
-        "⚡️ <b>Fastest: Instant Login.</b> One tap on the phone that is already "
-        "signed in to Telegram — no SMS, no code to type, and <b>no second phone</b>.\n\n"
+        f"{_login_method_blurb(ctx)}\n\n"
         "Choose how you want to log in:",
-        reply_markup=wizard_login_method_kb(),
+        reply_markup=wizard_login_method_kb(
+            one_phone_qr=bool(getattr(ctx.env, "public_url", None))
+        ),
     )
 
 
@@ -815,25 +842,69 @@ def _qr_caption(
     url: str,
     snapshot: dict | None = None,
     page_url: str | None = None,
+    public_url: str | None = None,
 ) -> str:
-    """Caption for the QR image, explaining that it renews itself."""
+    """Caption for the QR image, ordered by what this deployment can actually do.
+
+    Ordering matters more than wording here. The owner's phone is the *only*
+    signed-in Telegram session they have, so the camera route - which needs a
+    second screen - is the slowest possible answer for them, and the email code
+    is not an answer at all (it was ruled out, and it does not end in a logged-in
+    userbot). When this deployment has a public URL, the browser page lets the
+    same one phone approve the login, so it leads. When it does not, the caption
+    says so outright instead of sending the owner hunting for a button that will
+    not appear.
+    """
     renewed = ""
     if snapshot and snapshot.get("renewals"):
         renewed = (
             f"\n♻️ <i>Auto-renewed {snapshot['renewals']}× — the code stays valid while "
             "this screen is open.</i>"
         )
-    return (
-        "📷 <b>Scan this code with another device</b>\n\n"
-        "On the device that is <b>already signed in to Telegram</b>: "
+
+    camera = (
+        "📷 <b>Or scan with another device.</b> On a device already signed in: "
         "<b>Settings → Devices → Link Desktop Device</b>, then point its camera at "
         "the code above.\n\n"
-        "⚠️ <b>This route needs a camera and a second screen — it cannot be done from "
-        "one phone.</b> Telegram will not let an app approve a login from a link: "
-        "opening one inside Telegram only shows <i>“go to Settings → Devices → Scan "
-        "QR”</i>. That restriction is deliberate, so there is no bypass.\n\n"
-        "📧 <b>One phone only?</b> Use <b>Login With Email Code</b> instead — the code "
-        "arrives in an inbox and needs no second device.\n\n"
+        "⚠️ A <code>tg://login</code> link tapped <i>inside</i> a chat only shows "
+        "<i>“go to Settings → Devices → Scan QR”</i> — that is why the one-phone "
+        "route is a web page and not a chat button.\n\n"
+    )
+
+    if page_url:
+        one_phone = (
+            "🌐 <b>One phone? You can still do this.</b> The button "
+            "<b>🌐 Log In On This Phone (no camera)</b> opens a page <i>in your "
+            "browser</i>. Tap <b>Open Telegram</b> there, then <b>Approve</b> — the "
+            "login is approved by the app that is already on this phone. No code, no "
+            "SMS, no second device.\n\n"
+            f"{camera}"
+        )
+    elif public_url:
+        # The page can exist, it just has not been created yet. Name the button
+        # that creates it, because otherwise the only route a single phone has
+        # is the one whose button is missing from this very screen.
+        one_phone = (
+            "🌐 <b>One phone? You can still do this.</b> Tap "
+            "<b>🌐 Send Me the Login Link</b> below and open the page it gives you "
+            "<i>in this phone's browser</i>. On that page tap <b>Open Telegram</b>, "
+            "then <b>Approve</b>. No code, no SMS, no camera, no second device.\n\n"
+            f"{camera}"
+        )
+    else:
+        one_phone = (
+            "⚠️ <b>This route needs a camera and a second screen — it cannot be done "
+            "from one phone on this deployment.</b> Telegram will not let an app "
+            "approve a login from a link tapped inside a chat, and no "
+            "<code>PUBLIC_URL</code> / <code>RENDER_EXTERNAL_URL</code> is set, so the "
+            "one-phone browser page cannot be offered. Set the deployment's public "
+            "URL to get it — or use a second device that is already signed in to scan "
+            "the code above.\n\n"
+        )
+
+    return (
+        "📷 <b>QR login — no code is sent anywhere</b>\n\n"
+        f"{one_phone}"
         "♾ The code renews itself, so there is no rush — tokens live ~30s but a fresh "
         "one is issued the moment the old lapses. If a device says “code expired”, tap "
         "♻️ Refresh QR Image."
@@ -927,7 +998,7 @@ async def _show_qr_image(
         page_url = (
             manager.page_url(ctx.env.public_url) if manager and ctx.env.public_url else None
         )
-    caption = _qr_caption(url, page_url=page_url)
+    caption = _qr_caption(url, page_url=page_url, public_url=ctx.env.public_url)
     png = ctx.userbot.qr_code()
     if png is not None:
         from aiogram.types import BufferedInputFile
@@ -962,6 +1033,15 @@ async def _start_browser_login(ctx: AppContext, api_id: int, api_hash: str) -> s
     base = ctx.env.public_url
     if manager is None or not base:
         return None
+    # Do not open a second login for the same account. Two live
+    # ``auth.exportLoginToken`` / ``sendCode`` attempts on one api_id cancel each
+    # other (ENTITY_BOUNDS_INVALID), and the screen then reports "Telegram did
+    # not issue a QR token" - which reads as a broken deployment. This handler
+    # wants the *browser* login specifically, so a QR attempt is closed first;
+    # an existing browser attempt already has a page URL and is reused.
+    if manager.current is not None:
+        return manager.page_url(base)
+    await ctx.userbot.cancel_qr_login()
     res, _url = await manager.start(api_id, api_hash)
     if res.status is LoginStatus.ERROR:
         return None
@@ -1058,7 +1138,7 @@ async def cb_qr_refresh(callback: CallbackQuery, ctx: AppContext, state: FSMCont
         api_id, api_hash = await _resolve_api_creds(ctx, state)
         if api_id and api_hash:
             page_url = await _start_browser_login(ctx, int(api_id), str(api_hash))
-    caption = _qr_caption(current_url, snapshot, page_url)
+    caption = _qr_caption(current_url, snapshot, page_url, ctx.env.public_url)
     try:
         # Replace the photo in place so the chat does not fill with images.
         await callback.message.edit_media(
@@ -1205,13 +1285,42 @@ async def _show_no_code_help(
             "first (or tap ⬅️ Login Options)."
         )
 
+    # Lead with what Telegram's own answer rules in or out. When the attempt got
+    # the in-app channel with no fallback offered, there is no code request left
+    # that this bot can make arrive: SMS has been closed to third-party api_ids
+    # since Feb 2023, and since early 2026 the in-app copy is withheld too
+    # (Telethon #4730). Telling the owner to "change the channel to email" or to
+    # "resend" there is advice that cannot work, so the no-code routes lead.
+    if _no_sms_will_come(delivery):
+        header = (
+            "🚫 <b>Stop waiting — this attempt cannot deliver a code.</b>\n\n"
+            "Telegram answered your number with the <b>in-app channel and no "
+            "fallback</b>: no SMS, no voice call, and it will not switch to one on a "
+            "resend. That is a policy for apps using their own API ID (third-party "
+            "clients lost SMS in Feb 2023), not a mistake in your number or your API "
+            "hash.\n\n"
+            "✅ <b>Log in without a code at all:</b>\n"
+            "• <b>🌐 This phone</b> — <b>📷 Use QR Login Instead</b>, then "
+            "<b>🌐 Log In On This Phone (no camera)</b>. One phone, no code.\n"
+            "• <b>🔑 Another device already signed in</b> — "
+            "<b>Settings → Devices → Link Desktop Device</b> and scan the code "
+            "the QR screen shows.\n"
+            "• <b>⌨️ A session from a machine you control</b> — "
+            "<b>🔑 Paste Existing StringSession</b> under Login Options.\n\n"
+            "If the in-app message really did reach you, the paste/shortcut below "
+            "still works — but do not wait for an SMS, and do not resend: each retry "
+            "only burns the rate limit.\n\n"
+        )
+    else:
+        header = (
+            "📧 <b>Telegram offered an alternative channel.</b> A resend may switch "
+            "delivery (app message → SMS → call), and <b>📧 Get the code by email</b> "
+            "below reaches an inbox instead of the app.\n\n"
+        )
+
     text = (
         "❓ <b>No code received</b>\n\n"
-        "📧 <b>Fastest fix: change the channel.</b> Tap "
-        "<b>📧 Get the code by email</b> below. Telegram sends the login code to an "
-        "inbox instead of the app or SMS, which is the one delivery route it still "
-        "gives third-party apps. Everything below is about the code you are waiting "
-        "for.\n\n"
+        f"{header}"
         f"📞 Number used: <code>{html.escape(phone) or '—'}</code>\n\n"
         f"{where}\n\n"
         "<b>1. Check inside Telegram first (most common)</b>\n"
@@ -1225,8 +1334,9 @@ async def _show_no_code_help(
         "Use international format with the country code and <u>no</u> leading 0: "
         "<code>+251912345678</code>.\n\n"
         "<b>4. Try another delivery channel</b>\n"
-        "Tap 🔄 <b>Resend Code</b> — Telegram then switches channel "
-        "(app message → SMS → call). Telegram may also offer a voice call.\n\n"
+        "Tap 🔄 <b>Resend Code</b> — <i>only if Telegram named a fallback above.</i> "
+        "When it offered none, a resend asks for the same in-app channel again and "
+        "cannot produce an SMS or a call.\n\n"
         "<b>5. Wait out the rate limit</b>\n"
         "Repeated requests trigger Telegram's flood limit, after which <b>no</b> code is "
         "sent for a while. If you see a wait time, stop retrying for that long.\n\n"
@@ -1248,21 +1358,36 @@ async def _show_no_code_help(
         "timed out, the code may never have been sent — use an uptime monitor on "
         "<code>/health</code>, then try again."
     )
-    kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            # The no-code route first: it is the answer to "no code received".
-            [InlineKeyboardButton(text="📧 Get the code by email", callback_data="wiz:emailcode")],
-            [InlineKeyboardButton(text="📷 Use QR Login (no code needed)", callback_data="wiz:login_qr")],
-            [InlineKeyboardButton(text="🔄 Resend Code", callback_data="otp:resend")],
+    # Order the buttons by whether they can work for *this* attempt. A resend
+    # that Telegram will answer with the same in-app channel, and an email code
+    # the owner already ruled out, must not sit in front of the routes that need
+    # no delivery at all.
+    rows: list[list[InlineKeyboardButton]] = [
+        [InlineKeyboardButton(text="📷 Use QR Login (no code needed)", callback_data="wiz:login_qr")],
+        [InlineKeyboardButton(text="🔑 Paste a StringSession", callback_data="wiz:login_session")],
+    ]
+    if _no_sms_will_come(delivery):
+        rows.append(
             [
                 InlineKeyboardButton(
-                    text="🔁 Change Phone Number", callback_data="wiz:login_phone"
-                ),
-                InlineKeyboardButton(text="⬅️ Login Options", callback_data="wiz:login_method"),
-            ],
+                    text="🔄 Resend anyway (same channel)", callback_data="otp:resend"
+                )
+            ]
+        )
+    else:
+        rows.append(
+            [InlineKeyboardButton(text="🔄 Resend Code", callback_data="otp:resend")]
+        )
+        rows.append(
+            [InlineKeyboardButton(text="📧 Get the code by email", callback_data="wiz:emailcode")]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(text="🔁 Change Phone Number", callback_data="wiz:login_phone"),
+            InlineKeyboardButton(text="⬅️ Login Options", callback_data="wiz:login_method"),
         ]
     )
-    await safe_edit_text(callback, text, reply_markup=kb)
+    await safe_edit_text(callback, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 
 @router.callback_query(F.data.startswith("otp:"))

@@ -66,20 +66,33 @@ def wizard_welcome_kb(has_env_creds: bool, is_connected: bool) -> InlineKeyboard
     return b.as_markup()
 
 
-def wizard_login_method_kb() -> InlineKeyboardMarkup:
+def wizard_login_method_kb(one_phone_qr: bool = True) -> InlineKeyboardMarkup:
+    """Login methods, ordered by how likely they are to end in a live session.
+
+    The old order put email first on the theory that it is "the one channel
+    third-party apps still get". It is not: Telegram only sends an email code
+    once a login email has been set up for the account, so for most accounts
+    that button is another waiting screen. Meanwhile the QR route was labelled
+    "needs a second device" - true for the *camera*, but when this deployment
+    serves the one-phone browser page (``one_phone_qr``) the same phone can
+    approve the login and no code is involved at all.
+
+    Order:
+    1) QR - needs no delivery, and on a public deployment needs no second phone.
+    2) Phone + keypad - the right choice when Telegram does deliver.
+    3) Pasted StringSession - no delivery, but needs a machine to make it.
+    4) Email - kept, but honest about being a setup step.
+    """
     b = InlineKeyboardBuilder()
-    # Ordered by what actually works, not by how the feature is built.
-    # 1) Email: Telegram's only delivery channel that third-party apps still get
-    #    reliably (SMS was withdrawn in 2023; the in-app code is often withheld).
-    # 2) Phone + OTP: fine when Telegram does deliver.
-    # 3) QR: Telegram refuses tg://login links opened inside its own app and
-    #    requires the in-app camera ("must be scanned from QR-code using in-app
-    #    camera" - TDLib internalLinkTypeQrCodeAuthentication), so this route
-    #    always needs a second screen. It stays as a last resort.
-    b.button(text="📧 Login With Email Code (most reliable)", callback_data="wiz:emailcode")
+    qr_label = (
+        "📷 QR / One-Phone Login (no code)"
+        if one_phone_qr
+        else "📷 QR Code (scan with another device)"
+    )
+    b.button(text=qr_label, callback_data="wiz:login_qr")
     b.button(text="📱 Login with Phone + OTP Keypad", callback_data="wiz:login_phone")
-    b.button(text="📷 QR Code (needs a second device)", callback_data="wiz:login_qr")
     b.button(text="🔑 Paste Existing StringSession", callback_data="wiz:login_session")
+    b.button(text="📧 Login With Email Code", callback_data="wiz:emailcode")
     b.button(text="⬅️ Re-enter API Credentials", callback_data="wiz:step1_creds")
     b.adjust(1)
     return b.as_markup()
@@ -102,14 +115,19 @@ def otp_keypad_kb(current_digits: str) -> InlineKeyboardMarkup:
     b.button(text="📋 Paste the code", callback_data="otp:paste")
     b.button(text="🔄 Resend Code", callback_data="otp:resend")
     b.button(text="❓ No code received?", callback_data="otp:help")
-    # The route that cannot fail to deliver, next to the ones that can.
+    # The route that cannot fail to deliver, right after the keypad itself.
+    # This is what a third-party api_id actually needs: Telegram stops sending
+    # codes to clients using their own API ID (in-app copy withheld since early
+    # 2026, Telethon #4730), and no client-side change can reverse that. The
+    # login has to happen without a code.
     b.button(text="📷 Use QR Login Instead", callback_data="wiz:login_qr")
-    # The dead end this fixes: when no code ever arrives, the keypad used to
-    # offer only "resend" and "cancel". One tap now switches the *channel* to
-    # email, which Telegram still delivers to third-party apps.
-    b.button(text="📧 No code coming? Get it by email", callback_data="wiz:emailcode")
+    b.button(text="🔑 Paste a StringSession", callback_data="wiz:login_session")
+    # Kept as a route, but no longer in front of the no-code ones: Telegram only
+    # delivers an email code after a login email is set up, so it is a dead end
+    # for most accounts - which is why it must not look like the easy way out.
+    b.button(text="📧 Try an email code instead", callback_data="wiz:emailcode")
     b.button(text="❌ Cancel", callback_data="wiz:login_method")
-    b.adjust(3, 3, 3, 3, 1, 2, 1, 1, 1, 1)
+    b.adjust(3, 3, 3, 3, 1, 2, 1, 1, 1, 1, 1)
     return b.as_markup()
 
 
