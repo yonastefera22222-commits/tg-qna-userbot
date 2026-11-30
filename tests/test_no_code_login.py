@@ -100,17 +100,27 @@ def test_screen_can_always_ask_for_the_link_again() -> None:
     assert "wiz:loginlink" in callbacks
 
 
-def test_caption_admits_the_qr_route_needs_a_second_device() -> None:
-    """Telegram refuses in-app approval, so the screen must stop implying otherwise."""
+def test_caption_admits_the_camera_route_needs_a_second_device() -> None:
+    """Telegram refuses in-app approval of the *link*, so the camera route stands."""
     caption = _qr_caption(TOKEN_URL, page_url=PAGE_URL).lower()
     assert "second device" in caption
     assert "camera" in caption
+
+
+def test_caption_without_a_page_admits_one_phone_cannot_do_it() -> None:
+    """With no public URL there is genuinely no one-phone route to offer."""
+    caption = _qr_caption(TOKEN_URL).lower()
     assert "cannot be done from one phone" in caption
 
 
-def test_caption_points_one_phone_users_at_the_email_code() -> None:
-    caption = _qr_caption(TOKEN_URL, page_url=PAGE_URL)
-    assert "Email Code" in caption
+def test_caption_never_points_one_phone_users_at_the_email_code() -> None:
+    """Email was ruled out, and it does not end in a logged-in userbot.
+
+    With a public URL the browser page is the one-phone route; saying "use the
+    email code" instead sent the owner to a route they had already excluded.
+    """
+    for page_url in (PAGE_URL, None):
+        assert "email" not in _qr_caption(TOKEN_URL, page_url=page_url).lower()
 
 
 def test_caption_explains_why_a_link_cannot_approve() -> None:
@@ -120,7 +130,8 @@ def test_caption_explains_why_a_link_cannot_approve() -> None:
 
 def test_caption_without_a_page_still_describes_the_qr_route() -> None:
     caption = _qr_caption(TOKEN_URL)
-    assert "Link Desktop Device" in caption
+    assert "second device" in caption.lower()
+    assert "scan" in caption.lower()
 
 
 # ---------------------------------------------------------------------------
@@ -179,21 +190,52 @@ def test_otp_keypad_offers_the_email_route() -> None:
     assert "otp:resend" in callbacks
 
 
-def test_otp_keypad_escape_is_the_channel_that_delivers() -> None:
+def test_otp_keypad_escape_does_not_promise_email_is_the_fix() -> None:
+    """Email needs a login email set up first, so it is not the "no code" answer.
+
+    The no-code answer is QR / a pasted session; the email button is a route, not
+    a rescue. Labeling it "No code coming? Get it by email" sent the owner to a
+    channel that usually has nothing to deliver to.
+    """
     escape = next(b for b in _buttons(otp_keypad_kb("")) if b.callback_data == "wiz:emailcode")
     assert "email" in escape.text.lower()
-    assert "no code" in escape.text.lower()
+    assert "no code" not in escape.text.lower()
 
 
-def test_login_methods_lead_with_the_email_route() -> None:
+def test_otp_keypad_offers_the_no_code_routes_before_email() -> None:
+    """The routes that need no delivery at all must come first."""
+    callbacks = [b.callback_data for b in _buttons(otp_keypad_kb(""))]
+    assert callbacks.index("wiz:login_qr") < callbacks.index("wiz:emailcode")
+    assert callbacks.index("wiz:login_session") < callbacks.index("wiz:emailcode")
+
+
+def test_login_methods_lead_with_the_route_that_needs_no_delivery() -> None:
+    """QR needs no code at all; email needs a login email set up first."""
     first = wizard_login_method_kb().inline_keyboard[0][0]
-    assert first.callback_data == "wiz:emailcode"
-    assert "email" in first.text.lower()
+    assert first.callback_data == "wiz:login_qr"
+    assert "no code" in first.text.lower()
 
 
-def test_qr_is_labelled_as_needing_a_second_device() -> None:
-    qr = next(b for b in _buttons(wizard_login_method_kb()) if b.callback_data == "wiz:login_qr")
-    assert "second device" in qr.text.lower()
+def test_qr_is_labelled_as_a_second_device_only_without_a_public_url() -> None:
+    """The camera needs a second screen; the browser page does not.
+
+    Labeling it "needs a second device" unconditionally is what made the owner
+    believe one-phone login was impossible on a deployment that serves the page.
+    """
+    without = next(
+        b
+        for b in _buttons(wizard_login_method_kb(one_phone_qr=False))
+        if b.callback_data == "wiz:login_qr"
+    )
+    assert "another device" in without.text.lower()
+
+    with_page = next(
+        b
+        for b in _buttons(wizard_login_method_kb(one_phone_qr=True))
+        if b.callback_data == "wiz:login_qr"
+    )
+    assert "another device" not in with_page.text.lower()
+    assert "one-phone" in with_page.text.lower()
 
 
 def test_login_options_still_offer_every_route() -> None:
@@ -370,10 +412,16 @@ def test_login_client_uses_the_session_identity_telegram_accepts() -> None:
     assert init.app_version == "10.2.0 (4300)"
 
 
-def test_email_login_is_the_primary_login_offer() -> None:
-    """Telegram's email channel is the one third-party apps still get."""
+def test_email_login_is_offered_but_not_as_the_primary_offer() -> None:
+    """Email needs a login email set up first, so it cannot be the headline.
+
+    It also was explicitly ruled out for this owner: it does not end in a
+    logged-in userbot.
+    """
     from qna_bot.dashboard.keyboards import wizard_login_method_kb
 
-    first = wizard_login_method_kb().inline_keyboard[0][0]
-    assert first.callback_data == "wiz:emailcode"
-    assert "email" in first.text.lower()
+    kb = wizard_login_method_kb()
+    first = kb.inline_keyboard[0][0]
+    assert first.callback_data != "wiz:emailcode"
+    callbacks = {b.callback_data for b in _buttons(kb)}
+    assert "wiz:emailcode" in callbacks
