@@ -23,6 +23,10 @@ class WizardStates(StatesGroup):
 class GroupStates(StatesGroup):
     waiting_search_query = State()
     waiting_trigger_keywords = State()
+    #: Owner is sending the picture to store for one group. The chat id and the
+    #: screen to return to live in the FSM data, because the photo arrives with
+    #: no callback attached to carry them.
+    waiting_screenshot = State()
 
 
 class ExnessStates(StatesGroup):
@@ -60,3 +64,8 @@ AI_MENU_STATES = frozenset(
         *_state_names(ExnessStates),
     }
 )
+
+#: States whose input arrives as media rather than text. The wizard's catch-all
+#: answers *text*, so without this a photo sent to the screenshot step would be
+#: met with "I am waiting for a different kind of input" instead of being stored.
+MEDIA_MENU_STATES = frozenset(_state_names(GroupStates))

@@ -88,6 +88,10 @@ class GroupConfig:
     #: Answer "first comment" race signals with a fixed line, instantly and
     #: without an AI call. Off by default: it posts on its own.
     first_comment_enabled: bool = False
+    #: Post this group's stored screenshot when a host asks for one ("send
+    #: screenshot", "ss", "first ss"). Off by default for the same reason: it
+    #: posts on its own. The picture itself lives in ``group_screenshots``.
+    screenshot_enabled: bool = False
 
     def trigger_keyword_list(self) -> list[str]:
         if not self.trigger_keywords.strip():
@@ -164,7 +168,21 @@ class Database:
                 vision_enabled INTEGER NOT NULL DEFAULT 1,
                 forex_enabled INTEGER NOT NULL DEFAULT 0,
                 forex_live_data INTEGER NOT NULL DEFAULT 1,
-                first_comment_enabled INTEGER NOT NULL DEFAULT 0
+                first_comment_enabled INTEGER NOT NULL DEFAULT 0,
+                screenshot_enabled INTEGER NOT NULL DEFAULT 0
+            );
+
+            -- One stored screenshot per group. A BLOB column on ``groups`` was
+            -- the alternative, but every group query selects * and the image
+            -- would then be read (and held in memory) on paths that only want a
+            -- chat id. Kept in its own table so the ordinary group queries stay
+            -- small, and so a group with no picture costs one indexed miss.
+            CREATE TABLE IF NOT EXISTS group_screenshots (
+                chat_id INTEGER PRIMARY KEY,
+                image BLOB NOT NULL,
+                mime TEXT NOT NULL DEFAULT 'image/jpeg',
+                byte_size INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS answer_logs (
@@ -201,6 +219,7 @@ class Database:
             "forex_enabled": "INTEGER NOT NULL DEFAULT 0",
         "forex_live_data": "INTEGER NOT NULL DEFAULT 1",
         "first_comment_enabled": "INTEGER NOT NULL DEFAULT 0",
+        "screenshot_enabled": "INTEGER NOT NULL DEFAULT 0",
         }
         for column, ddl in additions.items():
             if column not in existing:
@@ -337,6 +356,11 @@ class Database:
                 if "first_comment_enabled" in row.keys()
                 else False
             ),
+            screenshot_enabled=(
+                bool(row["screenshot_enabled"])
+                if "screenshot_enabled" in row.keys()
+                else False
+            ),
         )
 
     async def upsert_group_metadata(
@@ -367,13 +391,13 @@ class Database:
                 detection_mode, local_math_enabled, cooldown_seconds,
                 human_delay_ms, reply_to_message, trigger_keywords, context_messages,
                 vision_enabled, forex_enabled, forex_live_data,
-                first_comment_enabled
+                first_comment_enabled, screenshot_enabled
             ) VALUES (
                 :chat_id, :title, :username, :enabled, :sender_filter, :answer_style,
                 :detection_mode, :local_math_enabled, :cooldown_seconds,
                 :human_delay_ms, :reply_to_message, :trigger_keywords, :context_messages,
                 :vision_enabled, :forex_enabled, :forex_live_data,
-                :first_comment_enabled
+                :first_comment_enabled, :screenshot_enabled
             )
             ON CONFLICT(chat_id) DO UPDATE SET
                 title = excluded.title,
@@ -391,7 +415,8 @@ class Database:
                 vision_enabled = excluded.vision_enabled,
                 forex_enabled = excluded.forex_enabled,
                 forex_live_data = excluded.forex_live_data,
-                first_comment_enabled = excluded.first_comment_enabled
+                first_comment_enabled = excluded.first_comment_enabled,
+                screenshot_enabled = excluded.screenshot_enabled
             """,
             {
                 **data,
@@ -402,6 +427,7 @@ class Database:
                 "forex_enabled": int(group.forex_enabled),
                 "forex_live_data": int(group.forex_live_data),
                 "first_comment_enabled": int(group.first_comment_enabled),
+                "screenshot_enabled": int(group.screenshot_enabled),
             },
         )
         await self.conn.commit()
@@ -419,6 +445,82 @@ class Database:
         cursor = await self.conn.execute(query)
         rows = await cursor.fetchall()
         return [self._row_to_group(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Stored screenshots (one per group)
+    # ------------------------------------------------------------------
+    #
+    # Kept in SQLite rather than a file on disk. The documented host is Render
+    # Free, whose filesystem is wiped on every restart and sleep, and whose only
+    # durable store is the database (which the owner is already backing up as
+    # BOT_STATE_B64). A picture written to ./data would be gone by the next
+    # question, and the symptom would be "the bot posts nothing" with no clue why.
+
+    #: Refuse anything larger than this. Telegram's own limit for a photo is
+    #: 10 MB, and a screenshot is a few hundred KB; the ceiling exists so a
+    #: mis-sent video or file cannot bloat the database.
+    MAX_SCREENSHOT_BYTES = 10 * 1024 * 1024
+
+    async def save_screenshot(
+        self, chat_id: int, image: bytes, *, mime: str = "image/jpeg"
+    ) -> None:
+        """Store this group's screenshot, replacing any previous one."""
+        if not image:
+            raise ValueError("empty image")
+        if len(image) > self.MAX_SCREENSHOT_BYTES:
+            raise ValueError(
+                f"screenshot is {len(image)} bytes; the limit is "
+                f"{self.MAX_SCREENSHOT_BYTES}"
+            )
+        await self.conn.execute(
+            """
+            INSERT INTO group_screenshots (chat_id, image, mime, byte_size, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(chat_id) DO UPDATE SET
+                image = excluded.image,
+                mime = excluded.mime,
+                byte_size = excluded.byte_size,
+                updated_at = excluded.updated_at
+            """,
+            (int(chat_id), image, mime, len(image), datetime.now(UTC).isoformat()),
+        )
+        await self.conn.commit()
+
+    async def get_screenshot(self, chat_id: int) -> tuple[bytes, str] | None:
+        """This group's screenshot as ``(bytes, mime)``, or ``None``."""
+        cursor = await self.conn.execute(
+            "SELECT image, mime FROM group_screenshots WHERE chat_id = ?", (int(chat_id),)
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        return bytes(row["image"]), str(row["mime"] or "image/jpeg")
+
+    async def screenshot_info(self, chat_id: int) -> dict[str, object] | None:
+        """Size and age of the stored picture, without loading the image.
+
+        Used by the settings screen, which shows "🖼 Screenshot: saved (412 KB)"
+        and must not pull a megabyte out of SQLite to do it.
+        """
+        cursor = await self.conn.execute(
+            "SELECT byte_size, mime, updated_at FROM group_screenshots WHERE chat_id = ?",
+            (int(chat_id),),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        return {
+            "byte_size": int(row["byte_size"]),
+            "mime": str(row["mime"] or "image/jpeg"),
+            "updated_at": str(row["updated_at"]),
+        }
+
+    async def delete_screenshot(self, chat_id: int) -> bool:
+        cursor = await self.conn.execute(
+            "DELETE FROM group_screenshots WHERE chat_id = ?", (int(chat_id),)
+        )
+        await self.conn.commit()
+        return cursor.rowcount > 0
 
     async def toggle_group_enabled(self, chat_id: int) -> GroupConfig | None:
         group = await self.get_group(chat_id)
@@ -626,6 +728,7 @@ class Database:
                 forex_enabled=bool(g_dict.get("forex_enabled", False)),
                 forex_live_data=bool(g_dict.get("forex_live_data", True)),
                 first_comment_enabled=bool(g_dict.get("first_comment_enabled", False)),
+                screenshot_enabled=bool(g_dict.get("screenshot_enabled", False)),
             )
             await self.save_group(group)
             restored_groups += 1
