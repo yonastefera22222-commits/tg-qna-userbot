@@ -527,6 +527,14 @@ async def msg_phone(message: Message, ctx: AppContext, state: FSMContext) -> Non
         await message.answer("❌ Missing API credentials. Send /setup to start Step 1 again.")
         return
 
+    # If the owner pressed "Get the login code by email" first, the number is being
+    # supplied only because that flow cannot start without one. Read the intent so
+    # the address is asked for next instead of dropping them onto the code keypad
+    # they just said they cannot use.
+    # Deliberately not cleared yet: if Telegram refuses the number, the owner
+    # stays on this step and the intent has to survive their retry.
+    wants_email = bool(data.get("login_email_requested"))
+
     status_msg = await message.answer("📡 Requesting login code from Telegram...")
     logger.info("Requesting a login code for %s", phone)
     res = await ctx.userbot.start_phone_login(int(api_id), str(api_hash), phone)
@@ -580,6 +588,21 @@ async def msg_phone(message: Message, ctx: AppContext, state: FSMContext) -> Non
     # Show the normalised E.164 number Telegram actually used (e.g. "+2519...").
     display_phone = ctx.userbot.pending_phone or phone
     await state.update_data(phone=display_phone, otp_digits="")
+
+    if wants_email:
+        # Continue the flow the owner actually chose. Cleared only now that it has
+        # been acted on, so a later attempt is not hijacked by a stale flag.
+        await state.update_data(login_email_requested=False)
+        await state.set_state(WizardStates.waiting_email_login_address)
+        await _safe_edit_message(
+            status_msg,
+            "✅ Telegram accepted the number.\n\n"
+            "📧 <b>Now send the email address</b> to receive the login code "
+            "(e.g. <code>you@gmail.com</code>).\n"
+            "<i>Your message is deleted immediately after it is read.</i>",
+        )
+        return
+
     await state.set_state(WizardStates.waiting_otp)
 
     if _no_sms_will_come(delivery):
@@ -675,8 +698,37 @@ async def cb_email_code(callback: CallbackQuery, ctx: AppContext, state: FSMCont
     silently withholds the in-app code for many accounts. Email is an official
     delivery channel for third-party apps, and Telegram's own mail servers send
     it, so nothing depends on an app session or an SMS gateway.
+
+    One precondition, and it used to be a dead end: moving the login code onto an
+    inbox happens *inside* a Telegram login (``account.sendVerifyEmailCode`` needs
+    the live ``phone_code_hash``). This button is the FIRST thing offered on the
+    login-method screen, so pressing it there used to ask for an email address and
+    then answer "No login in progress. Send your phone number again." - after the
+    address had already been typed. When there is no attempt yet, ask for the
+    number instead and come straight back here: the number is what was always
+    needed, and it is asked for in the same breath rather than as a punishment.
     """
     await callback.answer()
+    if not ctx.userbot.has_pending_login:
+        # Carried in the FSM data rather than inferred from the state name, so the
+        # number can arrive from the phone prompt, the recovery path or the
+        # catch-all and still continue into the address step.
+        await state.update_data(login_email_requested=True)
+        await state.set_state(WizardStates.waiting_login_email_address_phone)
+        await safe_edit_text(
+            callback,
+            "📧 <b>Get the login code by email</b>\n\n"
+            "Telegram will send the login code to an <b>email address</b> instead of "
+            "the Telegram app or SMS. This works for third-party apps, which is why it "
+            "actually arrives.\n\n"
+            "To switch the channel I first need to ask Telegram for this account, so "
+            "send the <b>phone number</b> of the account you are connecting "
+            "(international format):\n"
+            "• ✅ <code>+251912345678</code>\n"
+            "• ✅ <code>+15551234567</code>\n\n"
+            "📥 Then I will ask for the email address — you will not have to start over.",
+        )
+        return
     await state.set_state(WizardStates.waiting_email_login_address)
     await safe_edit_text(
         callback,
@@ -688,6 +740,19 @@ async def cb_email_code(callback: CallbackQuery, ctx: AppContext, state: FSMCont
         "<i>It becomes this account's Telegram login email. Your message is deleted "
         "immediately after it is read.</i>",
     )
+
+
+@router.message(NotACommand(), WizardStates.waiting_login_email_address_phone)
+async def msg_email_login_phone(message: Message, ctx: AppContext, state: FSMContext) -> None:
+    """Collect the number the email switch needs.
+
+    ``msg_phone`` does the work: it already validates the number, reports the
+    delivery channel Telegram chose, handles a missing login email, and routes a
+    refused number to a screen that explains itself. Duplicating that here would
+    mean two copies of the login's most delicate messages, drifting apart.
+    ``msg_phone`` sees this state and continues into the address step.
+    """
+    await msg_phone(message, ctx, state)
 
 
 @router.message(NotACommand(), WizardStates.waiting_email_login_address)
@@ -1759,45 +1824,53 @@ async def cmd_login_diagnose(message: Message, ctx: AppContext, state: FSMContex
     # Probe Telegram directly so the answer is authoritative.
     from telethon.sessions import StringSession as _SS
 
-    from ...userbot.login import describe_delivery, make_login_client
+    from ...userbot.login import make_login_client
 
     probe_phone = ctx.userbot.pending_phone or ""
     client = make_login_client(int(api_id), str(api_hash), session=_SS())
     try:
         await client.connect()
         lines.append("• Telegram connection: ✅ reachable")
-        if probe_phone:
-            try:
-                sent = await client.send_code_request(probe_phone)
-                delivery = describe_delivery(sent)
-                lines += [
-                    "",
-                    f"📨 <b>Telegram answered with:</b> "
-                    f"<code>{type(getattr(sent, 'type', sent)).__name__}</code>",
-                    f"• Delivered via: <b>{delivery.title}</b>",
-                    f"• Code length: {delivery.length or 'unknown'}",
-                ]
-                if delivery.channel.value == "setup_required":
-                    lines.append(
-                        "• ⚠️ <b>BLOCKED</b>: no code will ever arrive until a login email "
-                        "is set up (button below works)."
-                    )
-                    next_txt = (
-                        delivery.next_channel.value.replace("_", " ")
-                        if delivery.next_channel
-                        else "none offered"
-                    )
-                    lines.append(f"• Next channel on resend: <b>{next_txt}</b>")
-                    lines.append(
-                        "• ⚠️ Telegram <b>accepted</b> the request — that is not proof it "
-                        "delivered anything. Since Feb 2023 it sends no SMS to third-party "
-                        "clients, and since early 2026 it often withholds the in-app code too "
-                        "(Telethon #4730). If the service chat is empty, use the no-code login."
-                    )
-            except Exception as exc:
-                lines.append(f"• ⚠️ send_code_request failed: <code>{html.escape(str(exc)[:200])}</code>")
+        # Read the answer Telegram already gave. Never ask again: a fresh
+        # ``auth.sendCode`` here is a real code request as far as Telegram is
+        # concerned, so it invalidates the code the owner is holding, replaces the
+        # live login's hash, and burns the rate limit that later makes
+        # *everything* stop arriving. Diagnostics must not be able to do that —
+        # which is the opposite of how this command used to behave.
+        delivery = ctx.userbot.last_code_delivery
+        if delivery is not None:
+            lines += [
+                "",
+                f"📨 <b>This attempt's answer:</b> <code>{delivery.channel.value}</code>",
+                f"• Delivered via: <b>{delivery.title}</b>",
+                f"• Code length: {delivery.length or 'unknown'}",
+                f"• Next channel on resend: <b>"
+                f"{delivery.next_channel.value.replace('_', ' ') if delivery.next_channel else 'none offered'}</b>",
+            ]
+            if delivery.channel.value == "setup_required":
+                lines.append(
+                    "• ⚠️ <b>BLOCKED</b>: no code will ever arrive until a login email "
+                    "is set up (button below works)."
+                )
+            if _no_sms_will_come(delivery):
+                lines.append(
+                    "• ⚠️ Telegram chose the in-app channel and offered no SMS or call. "
+                    "Nothing will be sent by SMS for this attempt."
+                )
+            lines.append(
+                "• ℹ️ Telegram <b>accepting</b> a request is not proof it delivered "
+                "anything. Since Feb 2023 it sends no SMS to third-party clients, and "
+                "since early 2026 it often withholds the in-app code too (Telethon "
+                "#4730). If nothing appeared, use QR or email."
+            )
+        elif probe_phone:
+            lines.append(
+                "• A login for this number was requested, but its answer is not in "
+                "memory (the process restarted). <b>Not re-requested on purpose</b> — "
+                "asking again would invalidate the code you already have."
+            )
         else:
-            lines.append("• No phone number in progress — send one in Step 2 to probe delivery.")
+            lines.append("• No phone number in progress — send one in Step 2 to see the answer.")
     except Exception as exc:
         lines += ["", f"❌ <b>Cannot reach Telegram:</b> <code>{html.escape(str(exc)[:200])}</code>", ""]
         lines.append(

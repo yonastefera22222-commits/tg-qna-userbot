@@ -11,7 +11,13 @@ class WizardStates(StatesGroup):
     waiting_login_email = State()
     waiting_login_email_code = State()
     #: Owner asked for the *login* code by email (not the setup verification).
+    #: The switch happens inside a Telegram login, so this is reached only with a
+    #: live attempt - either from the code screen, or from the login-method screen
+    #: after ``waiting_login_email_address_phone`` has supplied the number.
     waiting_email_login_address = State()
+    #: Email chosen before any number was given: collect the number first, then
+    #: continue straight to the address instead of dropping the owner back out.
+    waiting_login_email_address_phone = State()
     waiting_email_login_code = State()
     waiting_qr_2fa = State()
     waiting_2fa = State()
