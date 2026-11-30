@@ -501,8 +501,12 @@ async def test_the_in_app_channel_explains_itself_without_hiding_the_keypad() ->
 
     said = message.sent[-1][1]
     assert "in-app channel" in said, "the honest explanation must still be there"
-    assert "service chat" in said.lower()
-    assert _keypad_callbacks(message)
+    # The chat has to be identified exactly, or the owner reads the wrong one.
+    assert "service notifications" in said.lower()
+    assert "42777" in said, "the verified chat's number must be named"
+    assert "blue check" in said.lower()
+    assert "never share" in said.lower() or "never asks" in said.lower()
+    assert _keypad_callbacks(message), "the keypad must still be there"
 
 
 @pytest.mark.asyncio

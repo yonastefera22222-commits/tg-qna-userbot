@@ -97,6 +97,9 @@ def otp_keypad_kb(current_digits: str) -> InlineKeyboardMarkup:
         text=f"✅ Submit ({len(current_digits)} digits)" if current_digits else "✅ Submit",
         callback_data="otp:submit",
     )
+    # The in-app channel puts the code in Telegram's verified service chat as a
+    # sentence, so pasting it is the reliable way to enter it.
+    b.button(text="📋 Paste the code", callback_data="otp:paste")
     b.button(text="🔄 Resend Code", callback_data="otp:resend")
     b.button(text="❓ No code received?", callback_data="otp:help")
     # The route that cannot fail to deliver, next to the ones that can.
@@ -106,7 +109,7 @@ def otp_keypad_kb(current_digits: str) -> InlineKeyboardMarkup:
     # email, which Telegram still delivers to third-party apps.
     b.button(text="📧 No code coming? Get it by email", callback_data="wiz:emailcode")
     b.button(text="❌ Cancel", callback_data="wiz:login_method")
-    b.adjust(3, 3, 3, 3, 1, 2, 1, 1, 1)
+    b.adjust(3, 3, 3, 3, 1, 2, 1, 1, 1, 1)
     return b.as_markup()
 
 
