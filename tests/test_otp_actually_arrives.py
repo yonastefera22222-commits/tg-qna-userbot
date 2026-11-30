@@ -38,6 +38,7 @@ from __future__ import annotations
 import ast
 import inspect
 import pathlib
+from unittest.mock import AsyncMock
 
 import pytest
 from telethon.tl import types as T
@@ -303,6 +304,33 @@ class _Bubble:
         return None
 
 
+class _BubbleWithKeyboard(_Bubble):
+    """Records the keyboard so the buttons actually rendered can be asserted."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.keyboards: list[object] = []
+
+    async def answer(self, text, **kwargs):
+        self.keyboards.append(kwargs.get("reply_markup"))
+        return await super().answer(text, **kwargs)
+
+    async def edit_text(self, text, **kwargs):
+        self.keyboards.append(kwargs.get("reply_markup"))
+        return await super().edit_text(text, **kwargs)
+
+    def callbacks(self) -> set[str]:
+        keyboard = self.keyboards[-1] if self.keyboards else None
+        if keyboard is None:
+            return set()
+        return {
+            button.callback_data
+            for row in keyboard.inline_keyboard
+            for button in row
+            if button.callback_data
+        }
+
+
 class _Callback:
     def __init__(self) -> None:
         self.message = _Bubble()
@@ -347,87 +375,28 @@ def _ctx(*, pending: bool, ok: bool = True):
 
 
 @pytest.mark.asyncio
-async def test_email_button_first_asks_for_the_number_not_the_address() -> None:
-    """The first button must not ask for an address it cannot use yet."""
+async def test_email_button_first_sends_the_owner_to_the_phone_step() -> None:
+    """The switch needs a live login, so the phone step is where it points.
+
+    The phone step is the one that always ends on the code keypad, so the owner
+    still gets a working screen - the email button is not a detour any more.
+    """
     state = _state()
     callback = _Callback()
     await wizard.cb_email_code(callback, _ctx(pending=False), state)
 
-    assert state.set_state.await_args.args[0] is (
-        wizard.WizardStates.waiting_login_email_address_phone
-    )
+    assert state.set_state.await_args.args[0] is wizard.WizardStates.waiting_phone
     screen = callback.message.sent[0][1]
     assert "phone number" in screen.lower()
     assert "no login in progress" not in screen.lower()
 
 
 @pytest.mark.asyncio
-async def test_the_number_then_continues_straight_to_the_address_step() -> None:
-    """After the number, the owner types ONE address - not the whole flow again."""
-    message = _Bubble()
-    message.text = "+251 91 234 5678"
-    state = _state({"api_id": 12345, "api_hash": "a" * 32, "login_email_requested": True})
-    ctx = _ctx(pending=False)
-
-    await wizard.msg_email_login_phone(message, ctx, state)
-
-    ctx.userbot.start_phone_login.assert_awaited_once()
-    assert state.set_state.await_args.args[0] is wizard.WizardStates.waiting_email_login_address
-    assert "email address" in message.sent[-1][1].lower()
-
-
-class _BubbleWithKeyboard(_Bubble):
-    """Records the keyboard so the offered escape route can be asserted."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.keyboards: list[object] = []
-
-    async def answer(self, text, **kwargs):
-        self.keyboards.append(kwargs.get("reply_markup"))
-        return await super().answer(text, **kwargs)
-
-    async def edit_text(self, text, **kwargs):
-        self.keyboards.append(kwargs.get("reply_markup"))
-        return await super().edit_text(text, **kwargs)
-
-    def callbacks(self) -> set[str]:
-        keyboard = self.keyboards[-1] if self.keyboards else None
-        if keyboard is None:
-            return set()
-        return {
-            button.callback_data
-            for row in keyboard.inline_keyboard
-            for button in row
-            if button.callback_data
-        }
-
-
-@pytest.mark.asyncio
-async def test_a_refused_number_says_why_and_offers_the_no_code_route() -> None:
-    """Telegram's own reason, plus a way out that needs no delivery at all."""
-    message = _BubbleWithKeyboard()
-    message.text = "+251912345678"
-    state = _state({"api_id": 12345, "api_hash": "a" * 32, "login_email_requested": True})
-
-    await wizard.msg_email_login_phone(message, _ctx(pending=False, ok=False), state)
-
-    assert "rate-limited" in message.sent[-1][1], "Telegram's reason must survive"
-    assert "wiz:login_qr" in message.callbacks(), "the route that cannot fail must be offered"
-
-
-@pytest.mark.asyncio
-async def test_email_mid_login_still_goes_straight_to_the_address() -> None:
+async def test_email_mid_login_goes_straight_to_the_address() -> None:
     state = _state()
     callback = _Callback()
     await wizard.cb_email_code(callback, _ctx(pending=True), state)
     assert state.set_state.await_args.args[0] is wizard.WizardStates.waiting_email_login_address
-
-
-def test_the_new_state_is_declared() -> None:
-    from qna_bot.dashboard.states import WizardStates
-
-    assert hasattr(WizardStates, "waiting_login_email_address_phone")
 
 
 # ---------------------------------------------------------------------------
@@ -450,25 +419,6 @@ def test_diagnostics_explains_that_accepting_is_not_delivering() -> None:
 
 
 @pytest.mark.asyncio
-async def test_the_email_intent_is_one_shot() -> None:
-    """It must not hijack the next attempt the owner makes."""
-    message = _Bubble()
-    message.text = "+251912345678"
-    state = _state({"api_id": 12345, "api_hash": "a" * 32, "login_email_requested": True})
-
-    await wizard.msg_email_login_phone(message, _ctx(pending=False), state)
-
-    # ``update_data`` is called with keywords, so the flag is in kwargs.
-    cleared = [
-        call.kwargs["login_email_requested"]
-        for call in state.update_data.await_args_list
-        if "login_email_requested" in call.kwargs
-    ]
-    assert cleared, "the flag must be cleared once it has been acted on"
-    assert cleared[-1] is False
-
-
-@pytest.mark.asyncio
 async def test_a_normal_number_still_goes_to_the_code_keypad() -> None:
     """Without the email intent the phone step is unchanged."""
     message = _Bubble()
@@ -481,3 +431,89 @@ async def test_a_normal_number_still_goes_to_the_code_keypad() -> None:
     states = [call.args[0] for call in state.set_state.await_args_list]
     assert wizard.WizardStates.waiting_otp in states
     assert wizard.WizardStates.waiting_email_login_address not in states
+
+
+# ---------------------------------------------------------------------------
+# The phone step must ALWAYS end on the code keypad
+# ---------------------------------------------------------------------------
+
+
+def _keypad_callbacks(message: _BubbleWithKeyboard) -> set[str]:
+    return {
+        callback
+        for callback in message.callbacks()
+        if callback.startswith("otp:d:")
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("channel", "next_channel", "length"),
+    [
+        # The case the owner is hitting: Telegram picks the in-app channel and
+        # offers nothing else. The keypad used to be replaced by a text screen.
+        (DeliveryChannel.TELEGRAM_APP, None, 5),
+        (DeliveryChannel.TELEGRAM_APP, DeliveryChannel.SMS, 5),
+        (DeliveryChannel.SMS, None, 5),
+        (DeliveryChannel.CALL, None, 5),
+        (DeliveryChannel.TELEGRAM_APP, DeliveryChannel.CALL, None),
+    ],
+)
+async def test_the_code_keypad_always_appears(channel, next_channel, length) -> None:
+    """It is the only place the code can be typed, so it must never disappear."""
+    message = _BubbleWithKeyboard()
+    message.text = "+251912345678"
+    state = _state({"api_id": 12345, "api_hash": "a" * 32})
+    ctx = _ctx(pending=False)
+    ctx.userbot.last_code_delivery = CodeDelivery(channel, "somewhere", "", length)
+    ctx.userbot.start_phone_login = AsyncMock(
+        return_value=LoginResult(
+            LoginStatus.CODE_SENT,
+            "ok",
+            delivery=CodeDelivery(channel, "somewhere", "", length, next_channel=next_channel),
+        )
+    )
+
+    await wizard.msg_phone(message, ctx, state)
+
+    states = [call.args[0] for call in state.set_state.await_args_list]
+    assert wizard.WizardStates.waiting_otp in states, "the wizard must be waiting for a code"
+    assert _keypad_callbacks(message), "the digit keypad must be on screen"
+    # And the way forward when nothing arrives must be on that same keyboard.
+    assert "otp:resend" in message.callbacks(), "Resend must be reachable"
+
+
+@pytest.mark.asyncio
+async def test_the_in_app_channel_explains_itself_without_hiding_the_keypad() -> None:
+    message = _BubbleWithKeyboard()
+    message.text = "+251912345678"
+    state = _state({"api_id": 12345, "api_hash": "a" * 32})
+    ctx = _ctx(pending=False)
+    ctx.userbot.start_phone_login = AsyncMock(
+        return_value=LoginResult(
+            LoginStatus.CODE_SENT,
+            "ok",
+            delivery=CodeDelivery(DeliveryChannel.TELEGRAM_APP, "Code sent inside Telegram", "", 5),
+        )
+    )
+
+    await wizard.msg_phone(message, ctx, state)
+
+    said = message.sent[-1][1]
+    assert "in-app channel" in said, "the honest explanation must still be there"
+    assert "service chat" in said.lower()
+    assert _keypad_callbacks(message)
+
+
+@pytest.mark.asyncio
+async def test_a_number_never_lands_on_the_email_step() -> None:
+    """The regression: a stale email intent sent the phone step to "send email"."""
+    message = _BubbleWithKeyboard()
+    message.text = "+251912345678"
+    state = _state({"api_id": 12345, "api_hash": "a" * 32, "login_email_requested": True})
+
+    await wizard.msg_phone(message, _ctx(pending=False), state)
+
+    states = [call.args[0] for call in state.set_state.await_args_list]
+    assert wizard.WizardStates.waiting_email_login_address not in states
+    assert _keypad_callbacks(message), "a number must always produce the keypad"
