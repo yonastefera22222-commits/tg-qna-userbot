@@ -68,10 +68,10 @@ def _otp_prompt_text(
         f"🔢 <b>Entered code:</b> <code>{masked}</code>\n\n"
         "💡 <i>Tap the keypad buttons below to enter your code.</i>\n"
         "<i>(Type digits spaced like <code>1 2 3 4 5</code> if you prefer.)</i>\n\n"
-        "⚡️ <b>No code arriving?</b> Telegram has stopped delivering login codes to "
-        "third-party clients for many accounts — the request succeeds and nothing is "
-        "sent. Tap <b>“No code coming? Get it by email”</b> below: email is the one "
-        "channel Telegram still delivers for third-party apps."
+        "⚡️ <b>No code arriving?</b> Tap <b>🔄 Resend Code</b> below — that makes "
+        "Telegram try a <i>different</i> channel for the same attempt (in-app message "
+        "→ SMS → phone call), and the keypad here stays valid for whichever one "
+        "arrives. If Telegram offers no SMS at all, the screen says so."
         f"{extra}"
     )
 
@@ -97,34 +97,24 @@ def _no_sms_will_come(delivery: CodeDelivery | None) -> bool:
 
 
 def _no_code_this_attempt_text(phone: str, delivery: CodeDelivery | None) -> str:
+    """Explain the in-app channel *without* taking the code keypad away.
+
+    This used to replace the keypad with a full screen of instructions. That was
+    the wrong trade: the keypad is the only place the code can be typed, and a
+    code does sometimes arrive in the Telegram service chat. Losing the keypad
+    looked exactly like "the bot will not let me enter my code".
+    """
     where = delivery.title if delivery is not None else "inside Telegram"
     return (
-        "<b>Step 2 / 4 — Where your code is</b>\n\n"
+        "⚠️ <b>Telegram chose the in-app channel for this attempt</b>\n\n"
         f"📞 Number: <code>{html.escape(phone)}</code>\n"
         f"📨 Telegram chose: <b>{html.escape(where)}</b>\n\n"
-        "⚠️ <b>For this attempt Telegram will not send an SMS or make a call.</b> "
-        "It has put the code inside the Telegram app on the phone that already has "
-        "this number — usually as a message in the <b>“Telegram” service chat</b> "
-        "(blue shield ✓), sometimes as a <b>“Confirm login”</b> prompt. Nothing will "
-        "arrive by SMS, however long you wait.\n\n"
-        "<b>Do this:</b>\n"
-        "1️⃣ Open Telegram on that phone → the <b>“Telegram”</b> chat at the top of "
-        "the list → look for the 5-digit code, or a “Yes, it's me” button.\n"
-        "2️⃣ Then tap <b>📷 Use QR Login</b> below if you would rather skip codes "
-        "entirely — it needs no delivery at all.\n\n"
-        "<i>Typing the code here still works if you find it.</i>"
-    )
-
-
-def _no_code_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="📷 Use QR Login (no code needed)", callback_data="wiz:login_qr")],
-            [InlineKeyboardButton(text="📧 Get the code by email", callback_data="wiz:emailcode")],
-            [InlineKeyboardButton(text="🔄 Resend Code", callback_data="otp:resend")],
-            [InlineKeyboardButton(text="⌨️ I have the code — type it", callback_data="otp:help")],
-            [InlineKeyboardButton(text="⬅️ Login Options", callback_data="wiz:login_method")],
-        ]
+        "For this attempt Telegram will not send an SMS or make a call. The code "
+        "goes to the <b>“Telegram” service chat</b> (blue shield \u2713) on the phone "
+        "that already has this number, sometimes as a <b>“Confirm login”</b> prompt.\n\n"
+        "<b>Tap \U0001f504 Resend Code</b> below to ask Telegram for an SMS or a call "
+        "instead, or open the service chat and type the code on the keypad.\n"
+        "<i>If neither works, \U0001f4f7 QR login needs no delivery at all.</i>"
     )
 
 
@@ -527,14 +517,6 @@ async def msg_phone(message: Message, ctx: AppContext, state: FSMContext) -> Non
         await message.answer("❌ Missing API credentials. Send /setup to start Step 1 again.")
         return
 
-    # If the owner pressed "Get the login code by email" first, the number is being
-    # supplied only because that flow cannot start without one. Read the intent so
-    # the address is asked for next instead of dropping them onto the code keypad
-    # they just said they cannot use.
-    # Deliberately not cleared yet: if Telegram refuses the number, the owner
-    # stays on this step and the intent has to survive their retry.
-    wants_email = bool(data.get("login_email_requested"))
-
     status_msg = await message.answer("📡 Requesting login code from Telegram...")
     logger.info("Requesting a login code for %s", phone)
     res = await ctx.userbot.start_phone_login(int(api_id), str(api_hash), phone)
@@ -589,43 +571,23 @@ async def msg_phone(message: Message, ctx: AppContext, state: FSMContext) -> Non
     display_phone = ctx.userbot.pending_phone or phone
     await state.update_data(phone=display_phone, otp_digits="")
 
-    if wants_email:
-        # Continue the flow the owner actually chose. Cleared only now that it has
-        # been acted on, so a later attempt is not hijacked by a stale flag.
-        await state.update_data(login_email_requested=False)
-        await state.set_state(WizardStates.waiting_email_login_address)
-        await _safe_edit_message(
-            status_msg,
-            "✅ Telegram accepted the number.\n\n"
-            "📧 <b>Now send the email address</b> to receive the login code "
-            "(e.g. <code>you@gmail.com</code>).\n"
-            "<i>Your message is deleted immediately after it is read.</i>",
-        )
-        return
-
     await state.set_state(WizardStates.waiting_otp)
 
-    if _no_sms_will_come(delivery):
-        # Telegram named the in-app channel and offered no alternative. No SMS and
-        # no call will ever be sent for this attempt, so a code keypad is a screen
-        # that can only ever time out. Say it plainly and lead with the routes that
-        # do not need any delivery at all.
-        await _safe_edit_message(
-            status_msg,
-            _no_code_this_attempt_text(display_phone, delivery),
-            reply_markup=_no_code_kb(),
-        )
-        return
-
+    # The keypad always appears. This used to be replaced by a wall of text when
+    # Telegram chose the in-app channel: the code really does reach the Telegram
+    # service chat sometimes, and without the keypad there was nowhere to type it,
+    # which reads as "the bot will not let me enter my code".
     prompt = _otp_prompt_text(display_phone, "", delivery=delivery)
-    # Be explicit that the request succeeding is not proof of delivery, and point
-    # at the route that needs no delivery at all. "The code never arrives" has
-    # been the recurring complaint; this is the screen where that happens.
-    prompt += (
-        "\n\n📷 <b>If nothing arrives, the QR code is guaranteed to work</b> — it "
-        "asks Telegram for no message at all. Tap <b>📷 Use QR Login Instead</b> below "
-        "and scan it from the Telegram app on a second device."
-    )
+    if _no_sms_will_come(delivery):
+        prompt += "\n\n" + _no_code_this_attempt_text(display_phone, delivery)
+    else:
+        # Be explicit that the request succeeding is not proof of delivery, and
+        # point at the route that needs no delivery at all.
+        prompt += (
+            "\n\n📷 <b>If nothing arrives, the QR code is guaranteed to work</b> — it "
+            "asks Telegram for no message at all. Tap <b>📷 Use QR Login Instead</b> below "
+            "and scan it from the Telegram app on a second device."
+        )
     await _safe_edit_message(status_msg, prompt, reply_markup=otp_keypad_kb(""))
 
 
@@ -710,23 +672,22 @@ async def cb_email_code(callback: CallbackQuery, ctx: AppContext, state: FSMCont
     """
     await callback.answer()
     if not ctx.userbot.has_pending_login:
-        # Carried in the FSM data rather than inferred from the state name, so the
-        # number can arrive from the phone prompt, the recovery path or the
-        # catch-all and still continue into the address step.
-        await state.update_data(login_email_requested=True)
-        await state.set_state(WizardStates.waiting_login_email_address_phone)
+        # The switch has to happen inside a live Telegram login. Send the owner to
+        # the phone step - which always ends on the code keypad - and say plainly
+        # that the address comes after. The phone step is never diverted into this
+        # flow: a number the owner sends always produces the keypad.
+        await state.set_state(WizardStates.waiting_phone)
         await safe_edit_text(
             callback,
             "📧 <b>Get the login code by email</b>\n\n"
-            "Telegram will send the login code to an <b>email address</b> instead of "
-            "the Telegram app or SMS. This works for third-party apps, which is why it "
-            "actually arrives.\n\n"
-            "To switch the channel I first need to ask Telegram for this account, so "
-            "send the <b>phone number</b> of the account you are connecting "
-            "(international format):\n"
+            "Telegram can send the login code to an <b>email address</b> instead of "
+            "the app or SMS. That switch happens inside a login, so I need to ask "
+            "Telegram for this account first.\n\n"
+            "📥 Send the <b>phone number</b> of the account you are connecting:\n"
             "• ✅ <code>+251912345678</code>\n"
             "• ✅ <code>+15551234567</code>\n\n"
-            "📥 Then I will ask for the email address — you will not have to start over.",
+            "<i>After the number you will get the code keypad; the email button is on "
+            "it, and tapping it there switches the channel.</i>",
         )
         return
     await state.set_state(WizardStates.waiting_email_login_address)
@@ -740,19 +701,6 @@ async def cb_email_code(callback: CallbackQuery, ctx: AppContext, state: FSMCont
         "<i>It becomes this account's Telegram login email. Your message is deleted "
         "immediately after it is read.</i>",
     )
-
-
-@router.message(NotACommand(), WizardStates.waiting_login_email_address_phone)
-async def msg_email_login_phone(message: Message, ctx: AppContext, state: FSMContext) -> None:
-    """Collect the number the email switch needs.
-
-    ``msg_phone`` does the work: it already validates the number, reports the
-    delivery channel Telegram chose, handles a missing login email, and routes a
-    refused number to a screen that explains itself. Duplicating that here would
-    mean two copies of the login's most delicate messages, drifting apart.
-    ``msg_phone`` sees this state and continues into the address step.
-    """
-    await msg_phone(message, ctx, state)
 
 
 @router.message(NotACommand(), WizardStates.waiting_email_login_address)
