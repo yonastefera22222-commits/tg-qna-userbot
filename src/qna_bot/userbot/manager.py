@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import io
 import logging
 import time
 from collections import deque
@@ -47,6 +48,7 @@ from .login import (
     render_qr_png,
     translate_send_error,
 )
+from .screenshot_race import is_screenshot_request
 
 __all__ = ["CodeDelivery", "LoginResult", "LoginStatus", "UserbotManager"]
 
@@ -994,6 +996,102 @@ class UserbotManager:
             latency_ms=0,
         )
 
+    async def _answer_screenshot_request(
+        self,
+        event: events.NewMessage.Event,
+        group: GroupConfig,
+        chat_id: int,
+        text: str,
+        dedup_key: tuple[int, int],
+        *,
+        received_at: float | None = None,
+    ) -> None:
+        """Post this group's stored screenshot. No model, no download, no API.
+
+        Same shape as the first-comment race: a dict hit, one Telethon upload and
+        a send. The picture is already in SQLite, so the only cost is the upload
+        itself.
+
+        Unlike first-comment, the owner's delay is honoured *in full*. There is
+        no prize for arriving first here - the host asked for a screenshot and
+        any member's will do - so the delay means what the dashboard says it
+        means. A half-second bias would just make the bot look robotic.
+        """
+        stored = await self._db.get_screenshot(int(chat_id))
+        if stored is None:
+            # Enabled but never given a picture: say so to the owner, stay silent
+            # in the group. Posting nothing at all is the honest behaviour; an
+            # invented image or an apology from the bot's own account in a
+            # giveaway group is not.
+            logger.info(
+                "Screenshot requested in %s but none stored; skipping.", group.title
+            )
+            self._record(
+                chat_id,
+                event.sender_id,
+                text,
+                "skip:screenshot_missing",
+                "no screenshot saved for this group (Dashboard → group → Screenshot)",
+            )
+            return
+
+        image, mime = stored
+        await wait_for_send(received_at, group.human_delay_ms)
+        self._recent_msg_ids.append(dedup_key)
+        self._last_reply_ts[int(chat_id)] = time.monotonic()
+
+        # A *bot* file id cannot be reused by a user account: the bot's token
+        # owns that reference, so sending it from the owner's session would
+        # fail. The bytes are uploaded from this account instead, which is also
+        # what makes the post look like a person attaching their own picture.
+        upload = io.BytesIO(image)
+        # Named, because Telethon derives both the mime type and the
+        # DocumentAttributeFilename from it.
+        upload.name = "screenshot.png" if mime == "image/png" else "screenshot.jpg"
+        try:
+            await event.client.send_file(
+                int(chat_id),
+                upload,
+                # force_document=False + a real image => a photo bubble, not a
+                # file attachment, which is what a host means by "screenshot".
+                force_document=False,
+                reply_to=(
+                    int(event.id) if group.reply_to_message else None
+                ),
+            )
+        except FloodWaitError as exc:
+            logger.warning(
+                "FloodWaitError (%ss) on screenshot post in %s", exc.seconds, group.title
+            )
+            return
+        except (ChatWriteForbiddenError, UserBannedInChannelError):
+            logger.warning("Cannot write in group %s; disabling it.", group.title)
+            group.enabled = False
+            await self._db.save_group(group)
+            await self.reload_cache()
+            return
+        except Exception as exc:  # noqa: BLE001 - never take the userbot down
+            logger.exception("Failed sending screenshot in %s: %s", group.title, exc)
+            return
+
+        self._answered_count += 1
+        self._record(
+            chat_id,
+            event.sender_id,
+            text,
+            "answered",
+            "screenshot (local, no AI)",
+        )
+        await self._db.log_answer(
+            chat_id=int(chat_id),
+            chat_title=group.title,
+            question_text=text,
+            answer_text=f"[screenshot {len(image)} bytes]",
+            provider="local",
+            model="screenshot",
+            latency_ms=0,
+        )
+
     async def _on_new_message(self, event: events.NewMessage.Event) -> None:
         # Taken before any work at all: the human delay is measured from the
         # moment the message reached us, so a slow path cannot spend the delay
@@ -1099,6 +1197,18 @@ class UserbotManager:
         # and a cooldown would silently skip the message that wins it.
         if group.first_comment_enabled and not has_image and is_first_comment(clean_text):
             await self._answer_first_comment(
+                event, group, chat_id, text, dedup_key, received_at=received_at
+            )
+            return
+
+        # "Screenshot first" race. Deliberately after the first-comment check:
+        # a host who says "first comment" and one who says "first screenshot"
+        # are asking for different things, and "first ss" must not be consumed
+        # by the comment matcher (it is not - "ss" is not a comment word).
+        # Runs before the pre-filter, which would drop "ss" for having no
+        # question word, and before any AI call.
+        if group.screenshot_enabled and not has_image and is_screenshot_request(clean_text):
+            await self._answer_screenshot_request(
                 event, group, chat_id, text, dedup_key, received_at=received_at
             )
             return

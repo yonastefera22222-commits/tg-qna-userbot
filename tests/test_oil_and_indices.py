@@ -83,6 +83,13 @@ def _an_open_market(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(market_mod, "datetime", _Clock)
     monkeypatch.setattr(sessions_mod, "datetime", _Clock)
 
+    # The shared daily fixture builds its bars from "now" too, so it has to read
+    # the same clock - otherwise the series and the feed disagree about which
+    # week it is and "last week" covers a different set of bars than intended.
+    import test_market as _tm
+
+    monkeypatch.setattr(_tm, "datetime", _Clock)
+
 
 def _quote_payload(price: float, *, minutes_ago: float = 1.0) -> list[dict]:
     """Three M1 candles, the newest closing at ``price``."""
@@ -434,8 +441,10 @@ async def test_oil_history_questions_are_computed_not_guessed() -> None:
     import test_market as tm
 
     fake = _mini_account()
-    # Same daily fixture the FX period tests use, so the expected high is the
-    # one already proven there - the only difference is the instrument.
+    # One weekday the whole world can agree on: a *completed* week is what this
+    # asserts, so the bars are built from a fixed date rather than "now". The
+    # live quote in the other tests is frozen by the autouse fixture above; this
+    # one needs the series frozen too, or it would only pass Tuesday to Sunday.
     fake.candles["D1:USOILm"] = tm.btc_payload()
     engine = _RecordingEngine(_feed(fake))
 

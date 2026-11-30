@@ -25,7 +25,7 @@ from ..keyboards import (
     wizard_login_method_kb,
     wizard_welcome_kb,
 )
-from ..states import AI_MENU_STATES, WizardStates
+from ..states import AI_MENU_STATES, MEDIA_MENU_STATES, WizardStates
 
 logger = logging.getLogger(__name__)
 
@@ -1654,7 +1654,7 @@ async def msg_any_fallback(message: Message, ctx: AppContext, state: FSMContext)
     # This handler exists to explain silence, never to hijack another feature's
     # input. If the active state belongs to the AI/model menus, let those routers
     # process the message instead.
-    if current in AI_MENU_STATES:
+    if current in AI_MENU_STATES or current in MEDIA_MENU_STATES:
         raise SkipHandler
     has_session = bool(await ctx.db.get_setting("tg_session"))
     text = (message.text or "").strip()

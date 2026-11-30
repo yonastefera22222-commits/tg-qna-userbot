@@ -46,9 +46,44 @@ REPORTED_QUESTION = "On the Exness BTC chart, what was the highest price recorde
 #: A tiny stand-in for a JPEG. Nothing decodes it; the engine only needs bytes.
 FAKE_POSTER = b"\xff\xd8\xff\xe0 poster-with-a-question-on-it"
 
+#: Monday of "this week" for the bars below. Recomputed by the fixture at the
+#: bottom of this block, so the series is always three sessions already past.
 MONDAY = datetime.now(UTC).replace(hour=12, minute=0, second=0, microsecond=0) - timedelta(
     days=datetime.now(UTC).weekday()
 )
+
+#: The moment the feed is made to believe it is. A Wednesday: the series below
+#: has three bars (Mon, Tue, Wed), all in the same calendar week and all in the
+#: past, so "the highest price this week" has one answer whatever day CI runs.
+FROZEN_NOW = datetime(2026, 11, 25, 12, 0, tzinfo=UTC)  # a Wednesday
+
+
+@pytest.fixture(autouse=True)
+def _frozen_week(monkeypatch):
+    """Pin the clock, and pin the fixtures to the same clock.
+
+    Without this the bars were built from the real Monday, so on a Monday two
+    of the three were *future* dates and "this week" contained one bar. The
+    assertion then failed with a number that was correct arithmetic over the
+    bars that actually existed - a test that only passed Tuesday to Sunday.
+    """
+    import test_photo_market_questions as _self
+
+    import qna_bot.ai.market as market_mod
+    import qna_bot.ai.sessions as sessions_mod
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):  # noqa: ANN001 - matches datetime.now
+            return FROZEN_NOW if tz is not None else FROZEN_NOW.replace(tzinfo=None)
+
+    monkeypatch.setattr(market_mod, "datetime", _Clock)
+    monkeypatch.setattr(sessions_mod, "datetime", _Clock)
+    monkeypatch.setattr(
+        _self,
+        "MONDAY",
+        FROZEN_NOW - timedelta(days=FROZEN_NOW.weekday()),
+    )
 
 
 def _bar(day_offset: int, high: float, low: float, open_: float, close: float) -> dict:

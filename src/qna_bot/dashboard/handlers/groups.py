@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import logging
 
 from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
@@ -11,8 +12,15 @@ from aiogram.types import CallbackQuery, Message
 from ...storage.database import GroupConfig
 from ..context import AppContext, safe_edit_text
 from ..filters import NotACommand
-from ..keyboards import delay_picker_kb, group_config_kb, groups_list_kb
+from ..keyboards import (
+    delay_picker_kb,
+    group_config_kb,
+    groups_list_kb,
+    screenshot_screen_kb,
+)
 from ..states import GroupStates
+
+logger = logging.getLogger(__name__)
 
 router = Router(name="groups")
 
@@ -90,6 +98,9 @@ def _group_settings_text(group: GroupConfig) -> str:
         "   uses FX conventions; it never invents a live price\n"
         "• <b>📈 Live Market Prices</b> fetches real quotes (fx, gold, oil,\n"
         "   indices, yields) so price questions get a number, not a refusal\n"
+        "• <b>🖼 Screenshot First Race</b> keeps one picture for this group and\n"
+        "   posts it when a host asks (\"screenshot\", \"ss\", \"first ss\"); tap the\n"
+        "   button to send or replace it. It honours the human delay in full.\n"
         f"• <b>🏷 Trigger Keywords:</b> {kw}"
     )
 
@@ -321,6 +332,15 @@ async def cb_group_cfg_update(
         group.local_math_enabled = not group.local_math_enabled
     elif field == "firstcmt":
         group.first_comment_enabled = not group.first_comment_enabled
+    elif field == "screenshot":
+        # Toggling ON without a stored picture would enable a feature that can
+        # only ever stay silent, so send the owner straight to the upload screen
+        # instead of leaving them with an ON badge and no picture.
+        if not group.screenshot_enabled and await ctx.db.screenshot_info(chat_id) is None:
+            await callback.answer()
+            await _open_screenshot_screen(callback, ctx, state, group, back_page, mode_flag)
+            return
+        group.screenshot_enabled = not group.screenshot_enabled
     elif field == "vision":
         group.vision_enabled = not group.vision_enabled
     elif field == "forex":
@@ -353,6 +373,209 @@ async def cb_group_cfg_update(
         _group_settings_text(group),
         reply_markup=group_config_kb(group, back_page, mode_flag),
     )
+
+
+SCREENSHOT_HELP = (
+    "🖼 <b>Screenshot for {title}</b>\n"
+    "━━━━━━━━━━━━━━━━━━━━\n"
+    "{status}\n\n"
+    "<b>Send the picture as a photo or an image file.</b>\n"
+    "A screenshot, a vote card, a receipt, a chart - whatever the hosts accept. "
+    "It is stored inside the bot's database, so it survives a restart and is "
+    "still there tomorrow.\n\n"
+    "When a host in this group asks for one - <code>screenshot</code>, "
+    "<code>ss</code>, <code>first ss</code>, <code>send screenshot</code> - the "
+    "bot posts this picture. The human delay applies in full.\n\n"
+    "<i>Sending a new picture replaces the old one. Nothing is posted until a "
+    "host asks.</i>"
+)
+
+
+async def _screenshot_status(ctx: AppContext, chat_id: int) -> str:
+    info = await ctx.db.screenshot_info(chat_id)
+    if info is None:
+        return "📷 <b>No picture saved yet</b>"
+    size_kb = max(1, int(info["byte_size"]) // 1024)
+    return f"✅ <b>Saved:</b> {size_kb} KB"
+
+
+async def _open_screenshot_screen(
+    callback: CallbackQuery,
+    ctx: AppContext,
+    state: FSMContext,
+    group: GroupConfig,
+    back_page: int,
+    mode_flag: str,
+) -> None:
+    """Ask for the picture, remembering which group and screen to return to."""
+    await state.update_data(
+        shot_chat_id=group.chat_id,
+        shot_back_page=back_page,
+        shot_mode_flag=mode_flag,
+    )
+    await state.set_state(GroupStates.waiting_screenshot)
+    await safe_edit_text(
+        callback,
+        SCREENSHOT_HELP.format(
+            title=html.escape(group.title),
+            status=await _screenshot_status(ctx, group.chat_id),
+        ),
+        reply_markup=screenshot_screen_kb(group.chat_id, back_page, mode_flag),
+    )
+
+
+@router.message(NotACommand(), GroupStates.waiting_screenshot, F.text.strip().lower() == "cancel")
+async def msg_screenshot_cancel(message: Message, ctx: AppContext, state: FSMContext) -> None:
+    """A typed "cancel" leaves the upload step, as the prompt invites.
+
+    Separate from the generic /cancel handler on purpose. /cancel clears the
+    whole FSM, which is right for the login wizard and wrong here: the owner
+    who cancels an upload wants their group's settings back, not the dashboard.
+    It must also be a *separate* handler, registered before the generic one,
+    because "which handler wins" is registration order, not the more specific
+    filter.
+    """
+    data = await state.get_data()
+    chat_id = data.get("shot_chat_id")
+    back_page = int(data.get("shot_back_page", 0))
+    mode_flag = str(data.get("shot_mode_flag", "d"))
+    await state.set_state(None)
+    group = await ctx.db.get_group(int(chat_id)) if chat_id is not None else None
+    if group is None:
+        await message.answer("Cancelled. Send /start to open the dashboard.")
+        return
+    await message.answer(
+        _group_settings_text(group),
+        reply_markup=group_config_kb(group, back_page, mode_flag),
+    )
+
+
+@router.callback_query(F.data.startswith("gshot:"))
+async def cb_screenshot(
+    callback: CallbackQuery, ctx: AppContext, state: FSMContext
+) -> None:
+    """Open the upload screen, or remove the stored picture."""
+    parts = (callback.data or "").split(":")
+    # gshot:open:<cid>:<page>:<mode>  |  gshot:del:<cid>:<page>:<mode>
+    action = parts[1] if len(parts) > 1 else "open"
+    chat_id = int(parts[2])
+    back_page = int(parts[3]) if len(parts) > 3 else 0
+    mode_flag = parts[4] if len(parts) > 4 else "d"
+
+    group = await ctx.db.get_group(chat_id)
+    if not group:
+        await callback.answer("Group not found", show_alert=True)
+        return
+
+    if action == "del":
+        removed = await ctx.db.delete_screenshot(chat_id)
+        # The flag goes off with the picture: "ON but nothing stored" is a
+        # setting that silently does nothing, and the owner would have no way to
+        # tell a broken feature from one they switched off.
+        if removed and group.screenshot_enabled:
+            group.screenshot_enabled = False
+            await ctx.db.save_group(group)
+            await ctx.userbot.reload_cache()
+        await callback.answer("Screenshot deleted" if removed else "Nothing stored")
+        await _open_screenshot_screen(callback, ctx, state, group, back_page, mode_flag)
+        return
+
+    await callback.answer()
+    await _open_screenshot_screen(callback, ctx, state, group, back_page, mode_flag)
+
+
+@router.message(NotACommand(), GroupStates.waiting_screenshot)
+async def msg_screenshot(message: Message, ctx: AppContext, state: FSMContext) -> None:
+    """Store the picture the owner just sent for this group.
+
+    Accepts a photo or an image sent as a file - hosts receive both, and
+    refusing the second only because Telegram wrapped it in a document would be
+    an arbitrary rule the owner cannot see. Anything else gets an explanation
+    and stays on this screen rather than dropping the state.
+    """
+    data = await state.get_data()
+    chat_id = data.get("shot_chat_id")
+    back_page = int(data.get("shot_back_page", 0))
+    mode_flag = str(data.get("shot_mode_flag", "d"))
+    if chat_id is None:
+        await state.set_state(None)
+        await message.answer(
+            "⚠️ That upload step expired (the bot restarted).\n\n"
+            "Open <b>/dashboard → 👥 Groups → your group → 🖼 Screenshot</b> and send it again."
+        )
+        return
+
+    group = await ctx.db.get_group(int(chat_id))
+    if not group:
+        await state.set_state(None)
+        await message.answer("❌ That group is no longer in the list.")
+        return
+
+    document = message.document
+    mime = ""
+    if message.photo:
+        mime = "image/jpeg"
+    elif document is not None:
+        mime = str(document.mime_type or "")
+        if not mime.startswith("image/"):
+            await message.answer(
+                "🖼 That is not an image.\n\n"
+                "Send a <b>photo</b>, or an image file (PNG, JPG). "
+                "PDFs and videos cannot be posted as a screenshot."
+            )
+            return
+    else:
+        await message.answer(
+            "🖼 Send the <b>picture</b> itself, not text.\n\n"
+            "A photo, or an image file. Send /cancel to go back."
+        )
+        return
+
+    try:
+        blob = await message.download()
+    except Exception as exc:  # noqa: BLE001 - a failed download is not fatal
+        logger.warning("Could not download the uploaded screenshot: %s", exc)
+        blob = None
+    if not blob:
+        await message.answer(
+            "⚠️ I could not download that picture.\n\n"
+            "Try sending it again as a photo (not as a file)."
+        )
+        return
+
+    try:
+        await ctx.db.save_screenshot(int(chat_id), bytes(blob), mime=mime)
+    except ValueError as exc:
+        await message.answer(f"⚠️ {html.escape(str(exc))}.\n\nSend a smaller picture.")
+        return
+    except Exception as exc:  # noqa: BLE001 - storage must not crash the bot
+        logger.exception("Failed storing screenshot: %s", exc)
+        await message.answer("⚠️ Could not save that picture. Try again.")
+        return
+
+    # Saving the picture switches the feature on: an image with no way to use it
+    # is the confusing half of the same mistake the toggle guards against.
+    group.screenshot_enabled = True
+    await ctx.db.save_group(group)
+    await ctx.userbot.reload_cache()
+    await state.set_state(None)
+
+    info = await ctx.db.screenshot_info(int(chat_id))
+    size_kb = max(1, int(info["byte_size"]) // 1024) if info else 0
+    await message.answer(
+        f"✅ <b>Screenshot saved for {html.escape(group.title)}</b> ({size_kb} KB)\n\n"
+        "🟢 The race is now <b>ON</b> for this group.\n"
+        "When a host asks for a screenshot the bot will post this picture, "
+        f"waiting {_delay_shown(group)} first (your human delay).\n\n"
+        "<i>The bot will not post it unasked.</i>",
+        reply_markup=group_config_kb(group, back_page, mode_flag),
+    )
+
+
+def _delay_shown(group: GroupConfig) -> str:
+    if int(group.human_delay_ms) <= 0:
+        return "no time at all"
+    return f"{int(group.human_delay_ms) / 1000:g}s"
 
 
 @router.message(NotACommand(), GroupStates.waiting_trigger_keywords)

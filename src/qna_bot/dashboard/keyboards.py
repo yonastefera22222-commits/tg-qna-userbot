@@ -295,6 +295,10 @@ def group_config_kb(group: GroupConfig, back_page: int, mode_flag: str) -> Inlin
         callback_data=f"gcfg:{cid}:firstcmt:{back_page}:{mode_flag}",
     )
     b.button(
+        text=f"🖼 Screenshot First Race: {'ON' if group.screenshot_enabled else 'OFF'}",
+        callback_data=f"gcfg:{cid}:screenshot:{back_page}:{mode_flag}",
+    )
+    b.button(
         text=f"📷 Answer Photo Questions: {'ON' if group.vision_enabled else 'OFF'}",
         callback_data=f"gcfg:{cid}:vision:{back_page}:{mode_flag}",
     )
@@ -332,7 +336,29 @@ def group_config_kb(group: GroupConfig, back_page: int, mode_flag: str) -> Inlin
         text="⬅️ Back to Groups",
         callback_data=f"grp:list:{back_page}:{mode_flag}",
     )
-    b.adjust(1, 1, 1, 1, 2, 2, 2, 1, 1)
+    # Rows stated explicitly rather than with a single adjust(): the list now has
+    # two conditional buttons, and a positional adjust() shifts every row after
+    # a conditional one, which is how "add a button" becomes "regroup the whole
+    # screen". One button per row for the wide toggles, then real pairs.
+    b.adjust(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
+    return b.as_markup()
+
+
+def screenshot_screen_kb(
+    chat_id: int, back_page: int, mode_flag: str
+) -> InlineKeyboardMarkup:
+    """Keyboard for the screenshot upload screen for one group."""
+    b = InlineKeyboardBuilder()
+    b.button(
+        text="🗑 Remove saved screenshot",
+        callback_data=f"gshot:del:{chat_id}:{back_page}:{mode_flag}",
+    )
+    b.button(
+        text="⬅️ Back to Group Settings",
+        # The existing settings screen, reused rather than reimplemented.
+        callback_data=f"grp:cfg:{chat_id}:{back_page}:{mode_flag}",
+    )
+    b.adjust(1, 1)
     return b.as_markup()
 
 
