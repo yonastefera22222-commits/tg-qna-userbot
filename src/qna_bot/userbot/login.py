@@ -418,6 +418,22 @@ def describe_next_channel(next_type: object) -> DeliveryChannel | None:
     return None
 
 
+def success_likely(sent: object) -> bool:
+    """True when Telegram's ``SentCode`` can actually be used to finish a login.
+
+    Only one thing is load-bearing: ``phone_code_hash``. Telegram ties every
+    subsequent ``signIn`` and ``resendCode`` to it, so an answer without one is
+    not a sent code no matter how successful the call looked. Everything else
+    (the delivery type, the length, the timeout) is advisory.
+    """
+    if sent is None:
+        return False
+    hash_value = getattr(sent, "phone_code_hash", None)
+    if not isinstance(hash_value, str):
+        return False
+    return bool(hash_value.strip())
+
+
 def describe_delivery(sent: object) -> CodeDelivery:
     """Turn a Telethon ``auth.SentCode`` into precise, actionable UI text.
 
@@ -1075,9 +1091,39 @@ class PhoneLoginSession:
             except (asyncio.CancelledError, Exception):
                 pass
 
-    async def _ensure_connected(self, client: TelegramClient) -> None:
-        if not client.is_connected():
+    async def _ensure_connected(self, client: TelegramClient) -> LoginResult | None:
+        """Reconnect the temporary login client. ``None`` means "go ahead".
+
+        This used to ``await client.connect()`` and let the exception escape, and
+        four callers (``resend_code``, ``submit_code``, ``submit_email_code``,
+        ``submit_password``) invoked it *outside* their ``try``. A socket that
+        dropped while the owner was typing - an idle timeout, a Render free-tier
+        hiccup, a phone switching networks - therefore raised straight out of the
+        handler. The dashboard never answers a callback with an exception, so the
+        owner saw the login screen sit there and the code they had just been sent
+        appeared to do nothing at all. That is indistinguishable from "Telegram
+        is not sending the code".
+
+        Returning a :class:`LoginResult` instead of raising lets each caller say
+        something useful, and - crucially - leaves the attempt in place so the
+        same code can be retried once the connection is back.
+        """
+        if client.is_connected():
+            return None
+        try:
             await client.connect()
+        except Exception as exc:
+            logger.warning(
+                "Could not reconnect the login client (%s: %s)", type(exc).__name__, exc
+            )
+            return LoginResult(
+                LoginStatus.ERROR,
+                "I lost the connection to Telegram while waiting for your code.\n\n"
+                "<b>Your code is still valid</b> — I am keeping this login attempt "
+                "open. Tap ✅ Submit again in a moment, or tap 🔄 Resend Code if "
+                "Telegram says it expired.",
+            )
+        return None
 
     # -- step 1: phone -> code -----------------------------------------
     def seed_snapshot(self, snapshot: dict[str, object] | None) -> None:
@@ -1202,6 +1248,35 @@ class PhoneLoginSession:
             logger.warning("send_code_request failed for %s: %s", parsed.e164, exc)
             return self._record_flood(translate_send_error(exc, parsed.e164))
 
+        if not success_likely(sent):
+            # ``sendCode`` can return a ``SentCode`` that carries no usable hash
+            # (a "successfully requested" answer with an empty/None
+            # ``phone_code_hash``). Storing it means every later ``signIn`` and
+            # ``resendCode`` is sent with a dead hash, so Telegram rejects the
+            # code the owner did receive and no correct code ever works. Fail
+            # loudly here instead of starting an attempt that cannot finish.
+            try:
+                await client.disconnect()
+            except Exception:  # pragma: no cover - best effort
+                pass
+            logger.warning(
+                "sendCode answered without a phone_code_hash for %s (%s)",
+                parsed.e164,
+                type(sent).__name__,
+            )
+            return LoginResult(
+                LoginStatus.ERROR,
+                "Telegram accepted the request for this number but did not return a "
+                "login handle (<code>phone_code_hash</code>), so any code it sent "
+                "cannot be verified.\n\n"
+                "That answer is not something a correct number or a better network "
+                "changes — it usually means the <b>API ID / API Hash</b> pair is not "
+                "the one this number should be using. Re-enter both from "
+                "<a href='https://my.telegram.org'>my.telegram.org</a> (⬅️ Login "
+                "Options → Re-enter API Credentials), logged in as the account you "
+                "are connecting.",
+            )
+
         delivery = describe_delivery(sent)
         blocked = delivery.channel is DeliveryChannel.SETUP_REQUIRED
         self._set_pending(
@@ -1266,7 +1341,9 @@ class PhoneLoginSession:
             )
 
         pending.touch()
-        await self._ensure_connected(pending.client)
+        failed = await self._ensure_connected(pending.client)
+        if failed is not None:
+            return failed
         try:
             sent = await pending.client(
                 SendVerifyEmailCodeRequest(
@@ -1310,7 +1387,9 @@ class PhoneLoginSession:
             )
 
         pending.touch()
-        await self._ensure_connected(pending.client)
+        failed = await self._ensure_connected(pending.client)
+        if failed is not None:
+            return failed
         try:
             await pending.client(
                 VerifyEmailRequest(
@@ -1375,7 +1454,9 @@ class PhoneLoginSession:
             )
 
         pending.touch()
-        await self._ensure_connected(pending.client)
+        failed = await self._ensure_connected(pending.client)
+        if failed is not None:
+            return failed
         try:
             sent = await pending.client(
                 SendVerifyEmailCodeRequest(
@@ -1470,7 +1551,9 @@ class PhoneLoginSession:
             )
 
         pending.touch()
-        await self._ensure_connected(pending.client)
+        failed = await self._ensure_connected(pending.client)
+        if failed is not None:
+            return failed
         try:
             verified = await pending.client(
                 VerifyEmailRequest(
@@ -1536,11 +1619,21 @@ class PhoneLoginSession:
             return self._cooldown_result()
 
         pending.touch()
-        await self._ensure_connected(pending.client)
+        failed = await self._ensure_connected(pending.client)
+        if failed is not None:
+            return failed
 
         # 1) Preferred: Telegram's own "resend the same attempt" endpoint.
         try:
             sent = await pending.client(ResendCodeRequest(pending.phone, pending.phone_code_hash))
+            if not success_likely(sent):
+                logger.warning("ResendCode answered without a phone_code_hash for %s", pending.phone)
+                return LoginResult(
+                    LoginStatus.ERROR,
+                    "Telegram answered the resend without a usable login handle, so a "
+                    "new code cannot be verified. Tap 🔁 Try Again to start the login "
+                    "over from your number.",
+                )
             pending.resend_count += 1
             delivery = describe_delivery(sent)
             pending.phone_code_hash = getattr(sent, "phone_code_hash", "") or pending.phone_code_hash
@@ -1567,6 +1660,18 @@ class PhoneLoginSession:
         except Exception as exc:
             logger.warning("Fresh send_code_request failed for %s: %s", pending.phone, exc)
             return self._record_flood(translate_send_error(exc, pending.phone))
+
+        if not success_likely(sent):
+            logger.warning(
+                "Fresh send_code_request answered without a phone_code_hash for %s",
+                pending.phone,
+            )
+            return LoginResult(
+                LoginStatus.ERROR,
+                "Telegram answered without a usable login handle, so a new code "
+                "cannot be verified. Tap 🔁 Try Again to start the login over from "
+                "your number.",
+            )
 
         delivery = describe_delivery(sent)
         pending.phone_code_hash = sent.phone_code_hash
@@ -1612,7 +1717,9 @@ class PhoneLoginSession:
             return LoginResult(LoginStatus.ERROR, "Code looks too short. Enter all digits sent by Telegram.")
 
         pending.touch()
-        await self._ensure_connected(pending.client)
+        failed = await self._ensure_connected(pending.client)
+        if failed is not None:
+            return failed
 
         try:
             await pending.client.sign_in(
@@ -1690,7 +1797,9 @@ class PhoneLoginSession:
             return LoginResult(LoginStatus.ERROR, "Please send your 2FA password (it cannot be empty).")
 
         pending.touch()
-        await self._ensure_connected(pending.client)
+        failed = await self._ensure_connected(pending.client)
+        if failed is not None:
+            return failed
         try:
             await pending.client.sign_in(password=password)
         except SessionPasswordNeededError:
