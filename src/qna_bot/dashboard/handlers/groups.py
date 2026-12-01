@@ -566,14 +566,33 @@ async def msg_screenshot(message: Message, ctx: AppContext, state: FSMContext) -
         )
         return
 
+    # ``bot.download()`` returns a ``BytesIO``, not ``bytes``. It is truthy, so it
+    # sailed past the "did the download work?" check, and ``bytes(BytesIO)``
+    # raises ``TypeError: 'bytes' object cannot be interpreted as an integer`` -
+    # which landed in the generic handler below as "Could not save that picture.
+    # Try again." on every single upload, with nothing wrong with the picture.
+    # Take the bytes out of the stream properly, whatever shape it came back in.
+    data = blob.getvalue() if hasattr(blob, "getvalue") else bytes(blob)
+
     try:
-        await ctx.db.save_screenshot(int(chat_id), bytes(blob), mime=mime)
+        await ctx.db.save_screenshot(int(chat_id), data, mime=mime)
     except ValueError as exc:
         await message.answer(f"⚠️ {html.escape(str(exc))}.\n\nSend a smaller picture.")
         return
     except Exception as exc:  # noqa: BLE001 - storage must not crash the bot
         logger.exception("Failed storing screenshot: %s", exc)
-        await message.answer("⚠️ Could not save that picture. Try again.")
+        # "Try again" was the entire message, so a definite failure looked like a
+        # flaky upload and the owner retried forever. Name the error: on a free
+        # host the database lives on an ephemeral disk, and a disk that is full
+        # or read-only is the usual reason a picture will not store.
+        await message.answer(
+            "⚠️ <b>I could not store that picture.</b>\n\n"
+            f"<code>{html.escape(type(exc).__name__)}: "
+            f"{html.escape(str(exc)[:160])}</code>\n\n"
+            "The upload itself was fine, so resending it will hit the same wall. "
+            "The usual cause is the host's disk: either it is full, or it is "
+            "read-only / ephemeral. Send /diag to check storage."
+        )
         return
 
     # Saving the picture switches the feature on: an image with no way to use it

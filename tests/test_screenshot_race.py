@@ -11,6 +11,7 @@ an ask), the *store* (one picture per group, surviving a restart), and the
 
 from __future__ import annotations
 
+import io
 import pathlib
 import re
 from unittest.mock import AsyncMock, MagicMock
@@ -882,6 +883,115 @@ async def test_download_failure_does_not_blame_the_format(tmp_path) -> None:
         text = message.answer.call_args[0][0].lower()
         assert "not as a file" not in text
         assert "20 mb" in text or "larger" in text
+    finally:
+        await ctx.ai.close()
+        await ctx.db.close()
+
+
+# ---------------------------------------------------------------------------
+# bot.download() returns a BytesIO, not bytes
+# ---------------------------------------------------------------------------
+
+
+def test_bytes_of_a_bytestream_is_not_the_content() -> None:
+    """``bytes(BytesIO)`` raises; it does not extract the bytes.
+
+    This is the whole bug: the handler did ``bytes(blob)`` where ``blob`` is
+    aiogram's ``BytesIO`` return value, so every *successful* download still
+    failed at save time with "Could not save that picture. Try again."
+    """
+    stream = io.BytesIO(b"\xff\xd8\xff\xe0payload")
+    assert bool(stream)  # the truthiness check passed: the download looked fine
+    with pytest.raises(TypeError):
+        bytes(stream)
+    assert stream.getvalue() == b"\xff\xd8\xff\xe0payload"
+
+
+@pytest.mark.asyncio
+async def test_photo_upload_stores_the_stream_contents(tmp_path) -> None:
+    """A real ``BytesIO`` from bot.download() must reach the database intact."""
+    from qna_bot.dashboard.handlers.groups import msg_screenshot
+
+    payload = PNG + b"tail"
+    ctx = await _ctx(tmp_path)
+    try:
+        await ctx.db.upsert_group_metadata(CHAT_ID, "G")
+        message = _photo_message(blob=io.BytesIO(payload))
+        await msg_screenshot(message, ctx, _state({"shot_chat_id": CHAT_ID}))
+        stored = await ctx.db.get_screenshot(CHAT_ID)
+        assert stored is not None
+        assert stored[0] == payload
+        assert "screenshot saved" in message.answer.call_args[0][0].lower()
+    finally:
+        await ctx.ai.close()
+        await ctx.db.close()
+
+
+@pytest.mark.asyncio
+async def test_photo_upload_still_accepts_raw_bytes(tmp_path) -> None:
+    """Whatever shape the download returns, the bytes are what get stored."""
+    from qna_bot.dashboard.handlers.groups import msg_screenshot
+
+    ctx = await _ctx(tmp_path)
+    try:
+        await ctx.db.upsert_group_metadata(CHAT_ID, "G")
+        message = _photo_message(blob=PNG)
+        await msg_screenshot(message, ctx, _state({"shot_chat_id": CHAT_ID}))
+        stored = await ctx.db.get_screenshot(CHAT_ID)
+        assert stored is not None and stored[0] == PNG
+    finally:
+        await ctx.ai.close()
+        await ctx.db.close()
+
+
+@pytest.mark.asyncio
+async def test_storage_failure_names_the_error_instead_of_saying_try_again(tmp_path) -> None:
+    """"Try again" made a definite failure look like a flaky upload."""
+    from qna_bot.dashboard.handlers.groups import msg_screenshot
+
+    ctx = await _ctx(tmp_path)
+    try:
+        await ctx.db.upsert_group_metadata(CHAT_ID, "G")
+        ctx.db.save_screenshot = AsyncMock(
+            side_effect=OSError("disk I/O error")
+        )
+        message = _photo_message(blob=io.BytesIO(PNG))
+        await msg_screenshot(message, ctx, _state({"shot_chat_id": CHAT_ID}))
+        text = message.answer.call_args[0][0]
+        assert "disk I/O error" in text
+        assert "resending it will hit the same wall" in text.lower()
+    finally:
+        await ctx.ai.close()
+        await ctx.db.close()
+
+
+@pytest.mark.asyncio
+async def test_diag_reports_disk_and_screenshot_storage(tmp_path) -> None:
+    """The message points at /diag, so /diag has to answer the question.
+
+    "Could not save that picture" is a storage question; before this, the
+    diagnostics screen said nothing at all about disk space or the screenshot
+    table, so the advice led nowhere.
+    """
+    from qna_bot.dashboard.handlers import dashboard
+
+    ctx = await _ctx(tmp_path)
+    try:
+        await ctx.db.upsert_group_metadata(CHAT_ID, "G")
+        group = await ctx.db.get_group(CHAT_ID)
+        group.enabled = True
+        group.screenshot_enabled = True
+        await ctx.db.save_group(group)
+        await ctx.db.save_screenshot(CHAT_ID, PNG)
+
+        message = MagicMock()
+        message.answer = AsyncMock()
+        await dashboard.cmd_diag(message, ctx)
+        text = message.answer.call_args[0][0]
+
+        assert "Disk free" in text
+        assert "Screenshots:" in text
+        assert "1 stored" in text
     finally:
         await ctx.ai.close()
         await ctx.db.close()
