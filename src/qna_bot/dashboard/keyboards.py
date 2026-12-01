@@ -319,6 +319,14 @@ def group_config_kb(group: GroupConfig, back_page: int, mode_flag: str) -> Inlin
         text=f"🖼 Screenshot First Race: {'ON' if group.screenshot_enabled else 'OFF'}",
         callback_data=f"gcfg:{cid}:screenshot:{back_page}:{mode_flag}",
     )
+    # A separate, unambiguous door to the picture itself. The toggle above opens
+    # the screen too, but a button called "Screenshot First Race" reads as an
+    # on/off switch, so the replace/remove actions need a label that says what it
+    # does - otherwise they are only found by accident.
+    b.button(
+        text="🖼 Change / Remove Screenshot",
+        callback_data=f"gshot:open:{cid}:{back_page}:{mode_flag}",
+    )
     b.button(
         text=f"📷 Answer Photo Questions: {'ON' if group.vision_enabled else 'OFF'}",
         callback_data=f"gcfg:{cid}:vision:{back_page}:{mode_flag}",

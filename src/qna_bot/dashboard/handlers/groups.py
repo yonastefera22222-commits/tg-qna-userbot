@@ -333,14 +333,21 @@ async def cb_group_cfg_update(
     elif field == "firstcmt":
         group.first_comment_enabled = not group.first_comment_enabled
     elif field == "screenshot":
-        # Toggling ON without a stored picture would enable a feature that can
-        # only ever stay silent, so send the owner straight to the upload screen
-        # instead of leaving them with an ON badge and no picture.
-        if not group.screenshot_enabled and await ctx.db.screenshot_info(chat_id) is None:
+        # Two reasons to open the screen instead of flipping the switch:
+        #   1. Turning it ON with no picture stored would enable a feature that
+        #      can only ever stay silent.
+        #   2. Once a picture *is* stored, the picture is what this button is
+        #      about - and the screen is the only place to replace or remove it.
+        #      It used to fall through to a bare toggle, so the owner tapped
+        #      "Screenshot First Race", saw the badge flip, and got no mention of
+        #      the screenshot at all: the replace feature was unreachable in
+        #      exactly the situation it exists for.
+        if await ctx.db.screenshot_info(chat_id) is None or group.screenshot_enabled:
             await callback.answer()
             await _open_screenshot_screen(callback, ctx, state, group, back_page, mode_flag)
             return
-        group.screenshot_enabled = not group.screenshot_enabled
+        # OFF with a picture stored: turning it on is a real toggle.
+        group.screenshot_enabled = True
     elif field == "vision":
         group.vision_enabled = not group.vision_enabled
     elif field == "forex":
