@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import shutil
 
 from aiogram import F, Router
 from aiogram.filters import Command
@@ -546,6 +547,29 @@ async def cmd_diag(message: Message, ctx: AppContext) -> None:
                         lines.append(
                             f"   ⚠️ <i>not offered by this Exness account: {missing}</i>"
                         )
+
+    # Storage verdict. This is where the screenshot upload lands, so "could not
+    # save that picture" is a disk question first. On a free host the database
+    # sits on an ephemeral disk that can also be full or read-only, and none of
+    # that is visible anywhere else in the dashboard.
+    try:
+        shot_groups = [g for g in enabled if g.screenshot_enabled]
+        stored = 0
+        for g in shot_groups:
+            if await ctx.db.screenshot_info(g.chat_id) is not None:
+                stored += 1
+        usage = shutil.disk_usage(ctx.env.db_path.parent)
+        free_mb = usage.free // (1024 * 1024)
+        lines.append(
+            f"{'🟢' if usage.free > 50 * 1024 * 1024 else '🔴'} <b>Disk free:</b> "
+            f"{free_mb} MB <i>({html.escape(str(ctx.env.db_path.parent))})</i>"
+        )
+        lines.append(
+            f"🖼 <b>Screenshots:</b> {stored} stored / {len(shot_groups)} "
+            f"race group{'s' if len(shot_groups) != 1 else ''}"
+        )
+    except Exception as exc:  # noqa: BLE001 - diagnostics must never break
+        lines.append(f"🔴 <b>Storage check failed:</b> <code>{html.escape(str(exc)[:120])}</code>")
 
     # Per-group verdict
     if enabled:
