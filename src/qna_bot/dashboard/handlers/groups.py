@@ -531,15 +531,38 @@ async def msg_screenshot(message: Message, ctx: AppContext, state: FSMContext) -
         )
         return
 
+    # ``message.download()`` does not exist in aiogram 3 - there is no such
+    # method on ``Message`` at all. Every upload therefore raised
+    # ``AttributeError``, which the ``except`` below swallowed into "I could not
+    # download that picture", even though the picture was fine. Downloads live on
+    # the Bot: ``bot.download(<Downloadable | file_id>)``.
+    #
+    # For a photo, Telegram sends several resized copies and the *last* one is
+    # the largest. Downloading "the message" would be ambiguous anyway, so the
+    # biggest render is chosen explicitly; a document is downloaded as-is.
+    target = document if document is not None else (message.photo or [None])[-1]
+    if target is None:  # pragma: no cover - guarded by the branches above
+        await message.answer("🖼 Send the picture itself, not text.")
+        return
+
     try:
-        blob = await message.download()
+        blob = await message.bot.download(target)
     except Exception as exc:  # noqa: BLE001 - a failed download is not fatal
         logger.warning("Could not download the uploaded screenshot: %s", exc)
         blob = None
     if not blob:
+        # Say what actually failed. "Send it as a photo (not as a file)" was
+        # wrong advice for a photo, and blaming the format hides the real
+        # causes: a >20 MB upload, or the host's bot token lacking access.
         await message.answer(
-            "⚠️ I could not download that picture.\n\n"
-            "Try sending it again as a photo (not as a file)."
+            "⚠️ <b>I could not fetch that picture from Telegram.</b>\n\n"
+            "The upload itself was fine — the download failed on my side. "
+            "The usual reasons:\n"
+            "• The file is <b>larger than 20 MB</b>, which Telegram will not let a "
+            "bot download.\n"
+            "• The transfer timed out on a slow connection.\n\n"
+            "Try again with a smaller screenshot, or send it as a "
+            "<b>photo</b> (Telegram compresses photos, so they stay small)."
         )
         return
 

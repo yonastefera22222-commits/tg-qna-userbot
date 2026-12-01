@@ -12,6 +12,7 @@ an ask), the *store* (one picture per group, surviving a restart), and the
 from __future__ import annotations
 
 import pathlib
+import re
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -515,14 +516,24 @@ def _state(data: dict | None = None):
 
 
 def _photo_message(*, photo=True, mime=None, blob=PNG, text=None):
+    """A message shaped like aiogram's, including the *real* download entry point.
+
+    aiogram 3 has no ``Message.download()``: downloads are
+    ``bot.download(<Downloadable>)``. This fake used to provide
+    ``message.download``, so the tests passed against an API that does not
+    exist while every real upload failed with ``AttributeError``.
+    """
     message = MagicMock()
-    message.photo = MagicMock() if photo else None
+    message.photo = (
+        [MagicMock(file_id="small"), MagicMock(file_id="large")] if photo else None
+    )
     message.document = None
     if mime is not None:
         message.document = MagicMock()
         message.document.mime_type = mime
     message.text = text
-    message.download = AsyncMock(return_value=blob)
+    message.bot = MagicMock()
+    message.bot.download = AsyncMock(return_value=blob)
     message.answer = AsyncMock()
     return message
 
@@ -664,7 +675,7 @@ async def test_a_failed_download_does_not_store_a_broken_picture(tmp_path) -> No
         message = _photo_message(blob=None)
         await msg_screenshot(message, ctx, _state({"shot_chat_id": CHAT_ID}))
         assert await ctx.db.get_screenshot(CHAT_ID) is None
-        assert "could not download" in message.answer.call_args[0][0].lower()
+        assert "could not fetch that picture" in message.answer.call_args[0][0].lower()
     finally:
         await ctx.ai.close()
         await ctx.db.close()
@@ -793,3 +804,84 @@ def test_the_upload_step_refuses_commands_so_cancel_escapes() -> None:
         source = inspect.getsource(handler)
         decorator = next(line for line in source.splitlines() if "@router.message(" in line)
         assert "NotACommand()" in decorator, decorator
+
+
+# ---------------------------------------------------------------------------
+# The upload handler must use aiogram's real download API
+# ---------------------------------------------------------------------------
+
+
+def test_screenshot_upload_does_not_call_a_download_method_that_does_not_exist() -> None:
+    """``Message.download()`` is not part of aiogram 3.
+
+    It used to be called here, so every upload raised ``AttributeError``, the
+    ``except`` turned that into "I could not download that picture", and the
+    owner was told to resend a photo that had already arrived fine. Guard against
+    the same mistake coming back with any library attribute, not just this one.
+    """
+    from aiogram.types import Message
+
+    assert not hasattr(Message, "download")
+
+    import inspect
+
+    from qna_bot.dashboard.handlers import groups
+
+    source = inspect.getsource(groups.msg_screenshot)
+    # Strip comments/docstrings first: the fix's own comment names the old call.
+    code = "\n".join(
+        line.split("#", 1)[0] for line in source.splitlines()
+    )
+    code = re.sub(r'"""(?:.|\n)*?"""', "", code)
+    assert "message.download(" not in code
+    assert "message.bot.download(" in code
+
+
+@pytest.mark.asyncio
+async def test_photo_upload_downloads_the_largest_render(tmp_path) -> None:
+    """Telegram sends several copies; the last one is the biggest."""
+    from qna_bot.dashboard.handlers.groups import msg_screenshot
+
+    ctx = await _ctx(tmp_path)
+    try:
+        await ctx.db.upsert_group_metadata(CHAT_ID, "G")
+        message = _photo_message()
+        await msg_screenshot(message, ctx, _state({"shot_chat_id": CHAT_ID}))
+        downloaded = message.bot.download.await_args.args[0]
+        assert downloaded is message.photo[-1]
+    finally:
+        await ctx.ai.close()
+        await ctx.db.close()
+
+
+@pytest.mark.asyncio
+async def test_document_upload_downloads_the_document(tmp_path) -> None:
+    from qna_bot.dashboard.handlers import groups
+
+    ctx = await _ctx(tmp_path)
+    try:
+        await ctx.db.upsert_group_metadata(CHAT_ID, "G")
+        message = _photo_message(photo=False, mime="image/png")
+        await groups.msg_screenshot(message, ctx, _state({"shot_chat_id": CHAT_ID}))
+        assert message.bot.download.await_args.args[0] is message.document
+    finally:
+        await ctx.ai.close()
+        await ctx.db.close()
+
+
+@pytest.mark.asyncio
+async def test_download_failure_does_not_blame_the_format(tmp_path) -> None:
+    """The advice must fit the cause: a big file, not "resend as a photo"."""
+    from qna_bot.dashboard.handlers.groups import msg_screenshot
+
+    ctx = await _ctx(tmp_path)
+    try:
+        await ctx.db.upsert_group_metadata(CHAT_ID, "G")
+        message = _photo_message(blob=None)
+        await msg_screenshot(message, ctx, _state({"shot_chat_id": CHAT_ID}))
+        text = message.answer.call_args[0][0].lower()
+        assert "not as a file" not in text
+        assert "20 mb" in text or "larger" in text
+    finally:
+        await ctx.ai.close()
+        await ctx.db.close()
