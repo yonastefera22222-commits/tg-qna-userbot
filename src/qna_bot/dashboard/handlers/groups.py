@@ -394,9 +394,36 @@ SCREENSHOT_HELP = (
 async def _screenshot_status(ctx: AppContext, chat_id: int) -> str:
     info = await ctx.db.screenshot_info(chat_id)
     if info is None:
-        return "📷 <b>No picture saved yet</b>"
+        return "📷 <b>No picture saved yet</b> — send one below to store it."
     size_kb = max(1, int(info["byte_size"]) // 1024)
-    return f"✅ <b>Saved:</b> {size_kb} KB"
+    age = _human_age(str(info.get("updated_at") or ""))
+    when = f" · saved {age}" if age else ""
+    return f"✅ <b>Saved:</b> {size_kb} KB{when}"
+
+
+def _human_age(stamp: str) -> str:
+    """"saved 5 minutes ago" for the stored picture, from its ISO timestamp.
+
+    A screenshot that was replaced an hour ago and one from last week look
+    identical as "412 KB", and knowing which is which is the whole question when
+    a host says the bot posted the wrong picture.
+    """
+    if not stamp:
+        return ""
+    try:
+        from datetime import datetime
+
+        when = datetime.fromisoformat(stamp)
+        seconds = max(0, int((datetime.now(when.tzinfo) - when).total_seconds()))
+    except Exception:  # pragma: no cover - malformed timestamp is not fatal
+        return ""
+    for limit, unit in ((60, "second"), (3600, "minute"), (86400, "hour")):
+        if seconds < limit:
+            divisor = 1 if limit == 60 else (60 if limit == 3600 else 3600)
+            value = max(1, seconds // divisor)
+            return f"{value} {unit}{'s' if value != 1 else ''} ago"
+    days = max(1, seconds // 86400)
+    return f"{days} day{'s' if days != 1 else ''} ago"
 
 
 async def _open_screenshot_screen(
@@ -480,8 +507,66 @@ async def cb_screenshot(
         await _open_screenshot_screen(callback, ctx, state, group, back_page, mode_flag)
         return
 
+    if action == "new":
+        # Replace: show what is stored *right now* before asking for a new one,
+        # so "replace" is not a blind overwrite. The current picture stays in the
+        # database until a new upload actually lands.
+        stored = await ctx.db.get_screenshot(chat_id)
+        if stored is not None:
+            await callback.answer("Send the new picture")
+            await _show_current_then_upload(
+                callback, ctx, state, group, stored, back_page, mode_flag
+            )
+            return
+
     await callback.answer()
     await _open_screenshot_screen(callback, ctx, state, group, back_page, mode_flag)
+
+
+async def _show_current_then_upload(
+    callback: CallbackQuery,
+    ctx: AppContext,
+    state: FSMContext,
+    group: GroupConfig,
+    stored: tuple[bytes, str],
+    back_page: int,
+    mode_flag: str,
+) -> None:
+    """Post the stored picture with an upload prompt instead of editing text.
+
+    The upload screen is normally a text message. Showing the existing picture
+    needs a photo, and a photo cannot be produced by editing a text message - so
+    this posts one message (the picture, captioned with the prompt) and leaves
+    the FSM in the same ``waiting_screenshot`` state the text screen sets. The
+    owner can then send a new picture, or tap a button below it.
+    """
+    await state.update_data(
+        shot_chat_id=group.chat_id,
+        shot_back_page=back_page,
+        shot_mode_flag=mode_flag,
+    )
+    await state.set_state(GroupStates.waiting_screenshot)
+    if callback.message is None:  # pragma: no cover - callback always has one here
+        return
+    image, mime = stored
+    info = await ctx.db.screenshot_info(group.chat_id)
+    size_kb = max(1, int(info["byte_size"]) // 1024) if info else max(1, len(image) // 1024)
+    from aiogram.types import BufferedInputFile
+
+    ext = "png" if "png" in (mime or "").lower() else "jpg"
+    await callback.message.answer_photo(
+        BufferedInputFile(image, filename=f"screenshot.{ext}"),
+        caption=(
+            f"🔄 <b>Replace the screenshot for {html.escape(group.title)}</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"☝️ This is the picture stored now ({size_kb} KB).\n\n"
+            "<b>Send the new picture</b> as a photo or an image file and it "
+            "replaces this one.\n\n"
+            "<i>Nothing changes until you send it — the picture above stays in "
+            "place if you change your mind.</i>"
+        ),
+        reply_markup=screenshot_screen_kb(group.chat_id, back_page, mode_flag),
+    )
 
 
 @router.message(NotACommand(), GroupStates.waiting_screenshot)
