@@ -558,7 +558,31 @@ async def msg_phone(message: Message, ctx: AppContext, state: FSMContext) -> Non
 
     status_msg = await message.answer("📡 Requesting login code from Telegram...")
     logger.info("Requesting a login code for %s", phone)
-    res = await ctx.userbot.start_phone_login(int(api_id), str(api_hash), phone)
+    # The request leaves the screen on "📡 Requesting..." until this handler
+    # answers. Any exception that escapes (a dropped connection, a timeout on a
+    # woken-up free-tier host, a bug in the login session) therefore left the
+    # owner staring at that message forever, with no keypad and no error - which
+    # is exactly what "Telegram is not sending me any OTP" looks like from the
+    # chat. The screen must always end up saying something.
+    try:
+        res = await ctx.userbot.start_phone_login(int(api_id), str(api_hash), phone)
+    except Exception as exc:  # noqa: BLE001 - must never strand the screen
+        logger.exception("start_phone_login raised for %s: %s", phone, exc)
+        await status_msg.edit_text(
+            "❌ <b>I could not finish asking Telegram for a code.</b>\n\n"
+            f"<code>{html.escape(type(exc).__name__)}: {html.escape(str(exc)[:160])}</code>\n\n"
+            "This is a fault on my side, not a wrong number and not a rate limit — "
+            "the request never got a clean answer.\n\n"
+            "Tap 🔁 Try Again. If it keeps happening, send /diag so the exact reply "
+            "from Telegram is on the record.",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="🔁 Try Again", callback_data="wiz:login_phone")],
+                    [InlineKeyboardButton(text="⬅️ Login Options", callback_data="wiz:login_method")],
+                ]
+            ),
+        )
+        return
     logger.info("Login code request for %s returned %s via %s", phone, res.status,
                 res.delivery.channel if res.delivery else "unknown")
 
@@ -1524,7 +1548,25 @@ async def _process_otp_submission(
     state: FSMContext,
     digits: str,
 ) -> None:
-    res = await ctx.userbot.submit_otp_code(digits)
+    # A valid code must never be lost to an exception. ``submit_otp_code`` now
+    # returns errors instead of raising, but a bug (or a network fault inside
+    # Telethon's own retry loop) must still not swallow the digits and leave the
+    # keypad looking like the code was rejected.
+    try:
+        res = await ctx.userbot.submit_otp_code(digits)
+    except Exception as exc:  # noqa: BLE001 - must never eat a valid code
+        logger.exception("submit_otp_code raised: %s", exc)
+        note = (
+            "❌ <b>I could not check that code.</b>\n\n"
+            f"<code>{html.escape(type(exc).__name__)}</code>\n\n"
+            "The code was <b>not</b> rejected — the check never completed. Your "
+            "digits are still on the keypad; tap ✅ Submit again."
+        )
+        if isinstance(target, CallbackQuery):
+            await safe_edit_text(target, note, reply_markup=otp_keypad_kb(digits))
+        else:
+            await target.answer(note, reply_markup=otp_keypad_kb(digits))
+        return
     data = await state.get_data()
     phone = str(data.get("phone", "")) or (ctx.userbot.pending_phone or "")
     delivery = ctx.userbot.last_code_delivery
