@@ -368,8 +368,21 @@ def group_config_kb(group: GroupConfig, back_page: int, mode_flag: str) -> Inlin
 def screenshot_screen_kb(
     chat_id: int, back_page: int, mode_flag: str
 ) -> InlineKeyboardMarkup:
-    """Keyboard for the screenshot upload screen for one group."""
+    """Keyboard for the screenshot upload screen for one group.
+
+    ``🔄 Replace`` is the reason this screen is worth opening with a picture
+    already stored: without it, changing a picture meant deleting it first, and
+    deleting it switches the race off - three steps and a feature silently
+    turned off in the middle. It sits above the destructive button, which goes
+    last.
+    """
     b = InlineKeyboardBuilder()
+    b.button(
+        text="🔄 Replace the screenshot",
+        # Same upload step as "open": it asks for a picture and changes nothing
+        # until a new one actually arrives.
+        callback_data=f"gshot:new:{chat_id}:{back_page}:{mode_flag}",
+    )
     b.button(
         text="🗑 Remove saved screenshot",
         callback_data=f"gshot:del:{chat_id}:{back_page}:{mode_flag}",
@@ -379,7 +392,7 @@ def screenshot_screen_kb(
         # The existing settings screen, reused rather than reimplemented.
         callback_data=f"grp:cfg:{chat_id}:{back_page}:{mode_flag}",
     )
-    b.adjust(1, 1)
+    b.adjust(1, 1, 1)
     return b.as_markup()
 
 
