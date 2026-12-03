@@ -8,6 +8,7 @@ import sys
 
 from .ai.engine import AIEngine
 from .ai.providers import PROVIDERS
+from .ai.week_cache import WeekCacheWarmer
 from .browser_login import BrowserLoginManager
 from .config import EnvConfig, load_env_config
 from .dashboard.bot import create_dashboard_bot
@@ -167,7 +168,17 @@ async def async_main() -> None:
     ai_engine.attach_market_settings(
         lambda: db.get_settings(AIEngine.MARKET_SETTING_KEYS)
     )
+    # ...and the precomputed week extremes. The numbers behind "highest this
+    # week" are computed before the question is asked, so answering it is one
+    # indexed row read instead of a broker round trip.
+    ai_engine.attach_market_cache(db)
     await ai_engine.start()
+
+    # The warmer is what makes that true: without it the cache would only ever
+    # fill after somebody asked, which is the latency being removed. It starts
+    # with a delay so boot, Telegram and the dashboard come first.
+    week_warmer = WeekCacheWarmer(ai_engine.market_feed, db)
+    week_warmer.start()
 
     userbot = UserbotManager(
         db=db,
@@ -219,6 +230,7 @@ async def async_main() -> None:
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
         logger.info("Shutting down gracefully...")
+        await week_warmer.stop()
         await browser_login.close()
         await userbot.stop()
         if health_server is not None:

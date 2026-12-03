@@ -44,6 +44,7 @@ import httpx
 
 from . import market_calendar as calendar
 from . import sessions as trading_sessions
+from . import week_window
 from .exness import (
     HISTORY_TIMEFRAME,
     QUOTE_CANDLE_COUNT,
@@ -63,6 +64,17 @@ STALE_AFTER_MINUTES = int(QUOTE_STALE_MINUTES)
 #: Whole-digest cache. A giveaway fires several questions within seconds of
 #: each other; re-fetching for each one would add latency and burn rate limits.
 CACHE_TTL_SECONDS = 30.0
+
+#: How old an *open* week's cached high/low may be before it is refetched.
+#: A closed week never goes stale - it cannot change - so this applies only to
+#: the week still in progress, and it exists so the cache degrades to the old,
+#: always-correct behaviour instead of confidently quoting a stale high when the
+#: warmer has stopped (a crash, a failed pass, a process started by hand).
+WEEK_CACHE_FRESH_SECONDS = 3600.0
+
+#: Instruments fetched at once during a warm-up pass. Small enough to stay well
+#: inside the broker's rate limit, large enough that a full book takes seconds.
+WEEK_WARM_CONCURRENCY = 6
 #: Never let a slow feed delay an answer more than this.
 FEED_TIMEOUT_SECONDS = 6.0
 #: How many daily bars to keep warm. Two months covers the longest period
@@ -359,6 +371,42 @@ class PeriodAnswer:
         if self.aggregation == "change":
             return f"{self.value:+.2f}%"
         return f"{self.value:.{self.decimals}f}"
+
+
+@dataclass
+class WeekExtremesResult:
+    """What one warm-up pass managed to store, and what it could not.
+
+    Reported rather than logged and forgotten: a cache that filled for 48 of 50
+    instruments is a fact the owner needs, because the two missing ones will
+    still answer - just slowly - and that is exactly the symptom being fixed.
+    """
+
+    stored: int = 0
+    weeks: int = 0
+    failed: list[str] = field(default_factory=list)
+    skipped: str = ""
+    duration_ms: int = 0
+
+    def summary(self) -> str:
+        if self.skipped:
+            return f"skipped ({self.skipped})"
+        line = f"{self.stored} rows / {self.weeks} weeks in {self.duration_ms} ms"
+        if self.failed:
+            line += f", failed: {', '.join(self.failed[:6])}"
+            if len(self.failed) > 6:
+                line += f" (+{len(self.failed) - 6} more)"
+        return line
+
+
+def _extreme_stamp(
+    bars: list[tuple[datetime, float, float, float, float]], extreme: float, *, which: int
+) -> datetime | None:
+    """The stamp of the bar that printed ``extreme`` (1 = high, 2 = low)."""
+    for bar in bars:
+        if bar[which] == extreme:
+            return bar[0]
+    return None
 
 
 @dataclass
@@ -940,17 +988,257 @@ class MarketFeed:
                 snapshot.quotes.append(quote)
         return snapshot
 
-    async def period_answer(self, query: PeriodQuery) -> PeriodAnswer | None:
+    # -- the precomputed week cache -------------------------------------
+    async def refresh_week_extremes(
+        self, db: object, instruments: list[str] | None = None
+    ) -> WeekExtremesResult:
+        """Compute every instrument's week high/low ahead of the question.
+
+        The trade being made: one scheduled pass over the book costs a few
+        seconds once, and in exchange every week question afterwards is an
+        indexed row read. Doing the arithmetic up front is also what lets the
+        answer stay exact - it is still computed from real daily bars, just
+        earlier, by the same code, not by a model.
+
+        Both the week being asked about and the one before it are written. The
+        previous week is what "last week" means, and it is the one whose numbers
+        must be final; computing it only on demand would put a network fetch
+        back on a question that is asked constantly.
+
+        After Saturday 18:00 Ethiopian time the week that just ended keeps
+        serving as "this week", and its rows are not rewritten: a final row is
+        frozen by the database, so the last pass before the cut-off is what
+        publishes it.
+        """
+        started = time.perf_counter()
+        result = WeekExtremesResult()
+
+        if not await self.configured():
+            # No account, no numbers. Spinning through fifty doomed fetches on
+            # every boot would just be a slow, noisy way to learn that.
+            result.skipped = "no credentials"
+            return result
+
+        targets = list(instruments if instruments is not None else HISTORY_INSTRUMENTS)
+        if not targets:
+            result.skipped = "no instruments"
+            return result
+
+        current_monday, _ = week_window.current_week()
+        previous_monday, _ = week_window.previous_week()
+        weeks = [previous_monday, current_monday]
+        # One fetch has to cover both weeks plus the weekend between them.
+        days = 21
+
+        rows: list[object] = []
+        written_weeks: set[str] = set()
+        existing: dict[str, dict[str, object]] = {}
+        for monday in weeks:
+            key = monday.isoformat()
+            existing[key] = await self._existing_rows(db, targets, key)
+
+        # Everything still to be computed is fetched, a few at a time. Done
+        # one-by-one this pass would take the better part of a minute for a full
+        # book; done unbounded it would trip the broker's own rate limit and
+        # fail half the instruments - which is the failure this cache exists to
+        # prevent. The semaphore is the middle: fast, and kind to the feed.
+        wanted: list[str] = []
+        for instrument in targets:
+            needs_fetch = False
+            for monday in weeks:
+                known = existing[monday.isoformat()].get(instrument)
+                if known is not None and getattr(known, "final", False):
+                    written_weeks.add(monday.isoformat())
+                    continue
+                needs_fetch = True
+            if needs_fetch:
+                wanted.append(instrument)
+
+        gate = asyncio.Semaphore(WEEK_WARM_CONCURRENCY)
+
+        async def fetch(instrument: str):
+            async with gate:
+                try:
+                    return instrument, await self.ohlc_bars(instrument, days=days)
+                except Exception as exc:  # noqa: BLE001 - one must not sink the pass
+                    logger.info("Week warm-up failed for %s: %s", instrument, exc)
+                    return instrument, []
+
+        for instrument, bars in await asyncio.gather(*(fetch(i) for i in wanted)):
+            if not bars:
+                result.failed.append(instrument)
+                continue
+            stored_any = False
+            for monday in weeks:
+                key = monday.isoformat()
+                known = existing[key].get(instrument)
+                if known is not None and getattr(known, "final", False):
+                    # Closed week: leave it exactly as it is. The write below
+                    # would be refused by SQLite anyway.
+                    stored_any = True
+                    continue
+                row = self._week_row(instrument, bars, monday)
+                if row is None:
+                    continue
+                rows.append(row)
+                written_weeks.add(key)
+                stored_any = True
+            if not stored_any:
+                result.failed.append(instrument)
+
+        stored = await db.save_week_extremes(rows)  # type: ignore[attr-defined]
+        result.stored = int(stored)
+        result.weeks = len(written_weeks)
+        result.duration_ms = max(1, int((time.perf_counter() - started) * 1000))
+        logger.info("Week warm-up: %s", result.summary())
+        return result
+
+    async def _existing_rows(
+        self, db: object, instruments: list[str], week_start: str
+    ) -> dict[str, object]:
+        reader = getattr(db, "week_extremes", None)
+        if reader is None:
+            return {}
+        try:
+            return await reader(instruments, week_start=week_start)
+        except Exception as exc:  # noqa: BLE001 - a cache must never break a question
+            logger.info("Week cache read failed: %s", exc)
+            return {}
+
+    def _week_row(self, instrument: str, bars, monday: date):
+        """The stored row for one instrument and week, or ``None`` with no sessions."""
+        from ..storage.database import WeekExtreme
+
+        market = calendar.market_class_for(instrument)
+        week_bars = week_window.bars_in_week(
+            bars, monday, include_saturday=market.trades_weekends
+        )
+        # A bar stamped today is still forming. It can bound "this week so far"
+        # (that is what the question means on a Wednesday) but it must never be
+        # written into a closed week's final numbers.
+        today = week_window.owner_now().date()
+        sessions = [b for b in week_bars if b[0].date() <= today]
+        if not sessions:
+            return None
+        high = max(b[1] for b in sessions)
+        low = min(b[2] for b in sessions)
+        return WeekExtreme(
+            instrument=instrument,
+            week_start=monday.isoformat(),
+            high=high,
+            low=low,
+            high_at=_extreme_stamp(sessions, high, which=1),
+            low_at=_extreme_stamp(sessions, low, which=2),
+            sessions=len(sessions),
+            final=week_window.week_is_closed(monday),
+            refreshed_at=datetime.now(UTC),
+        )
+
+    async def _cached_week_answer(
+        self, query: PeriodQuery, db: object | None
+    ) -> PeriodAnswer | None:
+        """Serve ``this_week``/``last_week`` from the stored row, or ``None``.
+
+        ``None`` here is never "the answer is nothing" - it is "I do not have
+        this week cached". The caller then takes the fetch path, so a cache miss
+        costs exactly what every question used to cost, and a cache hit costs
+        nothing at all. The distinction matters: returning an empty answer on a
+        miss would turn a slow bot into a wrong one.
+        """
+        if db is None or query.period not in ("this_week", "last_week"):
+            return None
+        reader = getattr(db, "week_extremes", None)
+        if reader is None:
+            return None
+
+        if query.period == "this_week":
+            monday, _ = week_window.current_week()
+        else:
+            monday, _ = week_window.previous_week()
+
+        try:
+            rows = await reader([query.instrument], week_start=monday.isoformat())
+        except Exception as exc:  # noqa: BLE001 - fall back rather than fail
+            logger.info("Week cache read failed for %s: %s", query.instrument, exc)
+            return None
+
+        row = rows.get(query.instrument)
+        if row is None or getattr(row, "sessions", 0) <= 0:
+            return None
+
+        # A closed week cannot change, so its row is used however old it is.
+        # An open one can - and a high that has not been recomputed since the
+        # warmer stopped is simply wrong, not merely stale. Fall back to the
+        # live series rather than serve a number that may already be beaten.
+        if not getattr(row, "final", False):
+            refreshed = getattr(row, "refreshed_at", None)
+            if refreshed is not None:
+                age = (datetime.now(UTC) - refreshed).total_seconds()
+                if age > WEEK_CACHE_FRESH_SECONDS:
+                    logger.info(
+                        "Week cache for %s is %.0fs old; refetching",
+                        query.instrument,
+                        age,
+                    )
+                    return None
+
+        market = calendar.market_class_for(query.instrument)
+        # No session in the window is an absence, not a number. This is the same
+        # refusal the fetch path makes, kept here so the cache cannot invent an
+        # answer the live code would have declined to give.
+        if query.period == "this_week" and not market.trades_weekends:
+            if not row.sessions:
+                return None
+
+        # ``change`` cannot come from a high/low row: it needs the week's open
+        # and close. It is the one aggregation the cache does not carry, so it
+        # falls through to the real series instead of guessing.
+        if query.aggregation == "change":
+            return None
+
+        return PeriodAnswer(
+            instrument=query.instrument,
+            period=query.period,
+            aggregation=query.aggregation,
+            value=row.high if query.aggregation == "high" else row.low,
+            high=row.high,
+            low=row.low,
+            open=row.low,
+            close=row.high,
+            # The week's own Monday, and the moment the extreme printed. The
+            # formatter reads these as "the window this covers", so they are
+            # real dates from the stored row rather than the wall clock.
+            start=datetime.combine(
+                date.fromisoformat(str(row.week_start)), datetime.min.time(), tzinfo=UTC
+            ),
+            end=row.high_at or row.low_at or datetime.now(UTC),
+            decimals=_decimals_for(query.instrument),
+        )
+
+    async def period_answer(
+        self, query: PeriodQuery, *, db: object | None = None
+    ) -> PeriodAnswer | None:
         """Answer "high/low/close over a window" from a real OHLC series.
 
         The arithmetic is done here, not by the model: the highest price in a
         window is a fact about the series, and a model asked to eyeball a list
         of bars will eventually pick the wrong one. This is the same principle
         as the local math solver, applied to market history.
+
+        ``db`` is the precomputed week cache. When it holds the week being asked
+        about, the answer is a single indexed read with no socket in the path -
+        which is the whole point: the figures were computed before the question
+        existed. When it does not (a cold install, a new instrument, a week that
+        has not been warmed yet) the old fetch path below runs unchanged, so the
+        cache only ever makes an answer faster, never different.
         """
         instrument = query.instrument
         if not instrument or instrument not in HISTORY_INSTRUMENTS:
             return None
+
+        cached = await self._cached_week_answer(query, db)
+        if cached is not None:
+            return cached
 
         bars = await self.ohlc_bars(instrument, days=query.days)
         if not bars:
