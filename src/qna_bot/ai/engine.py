@@ -222,6 +222,20 @@ class AIEngine:
         # Serves live prices to Forex groups. Injectable so tests never touch
         # the network.
         self.market_feed = market_feed or MarketFeed()
+        #: The week-extreme cache. Set at startup by
+        #: :meth:`attach_market_cache`; ``None`` means "no precomputed answers
+        #: available", and every question then takes the ordinary fetch path.
+        self.market_cache: object | None = None
+
+    def attach_market_cache(self, db: object) -> None:
+        """Give the feed the database its week extremes are precomputed into.
+
+        Separate from :meth:`attach_market_settings` because they answer
+        different questions: the settings decide *whether* the bot may quote
+        prices, the cache decides whether quoting them needs a network round
+        trip. A bot can legitimately have one and not the other.
+        """
+        self.market_cache = db
 
     def attach_market_settings(self, loader) -> None:
         """Point the market feed at the database the owner saves keys into.
@@ -392,7 +406,9 @@ class AIEngine:
         if forex_group and live_data and asked:
             period = parse_period_query(asked)
             if period is not None and period.instrument:
-                computed = await self.market_feed.period_answer(period)
+                computed = await self.market_feed.period_answer(
+                    period, db=self.market_cache
+                )
                 if computed is not None:
                     elapsed_ms = max(1, int((time.perf_counter() - t0) * 1000))
                     return AnswerResult(

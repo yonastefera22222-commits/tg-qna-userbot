@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import shutil
+from datetime import UTC, datetime
 
 from aiogram import F, Router
 from aiogram.filters import Command
@@ -16,6 +17,7 @@ from aiogram.types import (
     Message,
 )
 
+from ...ai import week_window
 from ...ai.language import is_amharic
 from ...ai.providers import PROVIDERS
 from ...storage.database import GroupConfig
@@ -547,6 +549,38 @@ async def cmd_diag(message: Message, ctx: AppContext) -> None:
                         lines.append(
                             f"   ⚠️ <i>not offered by this Exness account: {missing}</i>"
                         )
+
+            # The week cache: week questions are answered from stored rows, so
+            # an empty cache is *the* reason they would be slow. Reported here
+            # because otherwise the cache failing looks exactly like nobody
+            # having asked a week question yet.
+            try:
+                state = await ctx.db.week_extremes_state()
+            except Exception as exc:  # noqa: BLE001 - diagnostics must never fail
+                lines.append(f"📅 <b>Week cache:</b> unreadable ({html.escape(str(exc))})")
+            else:
+                if not state["instruments"]:
+                    lines.append(
+                        "🟡 <b>Week cache:</b> empty — week questions will fetch "
+                        "live (slow). It fills a few seconds after startup, then "
+                        "every 5 minutes."
+                    )
+                else:
+                    age = state["last_refreshed_at"]
+                    if age is not None:
+                        minutes = int((datetime.now(UTC) - age).total_seconds() // 60)
+                        freshness = f"{minutes} min ago"
+                        # On a closed week the numbers are final and the age is
+                        # meaningless; saying "3h ago" there would read as broken.
+                        if week_window.is_week_closed():
+                            freshness = "week final"
+                    else:  # pragma: no cover - a row always carries a stamp
+                        freshness = "unknown"
+                    lines.append(
+                        f"🟢 <b>Week cache:</b> {state['instruments']} instruments · "
+                        f"{len(state['weeks'])} week(s) · {state['final_weeks']} final · "
+                        f"refreshed {freshness}"
+                    )
 
     # Storage verdict. This is where the screenshot upload lands, so "could not
     # save that picture" is a disk question first. On a free host the database

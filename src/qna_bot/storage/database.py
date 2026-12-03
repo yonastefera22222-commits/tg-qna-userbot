@@ -112,6 +112,32 @@ class AnswerLog:
     created_at: str
 
 
+@dataclass
+class WeekExtreme:
+    """One instrument's high and low for one calendar week.
+
+    Computed ahead of the question from real daily OHLC bars and then read back
+    as a single indexed row. ``sessions`` is what makes the row useful and
+    honest at the same time: a week with zero sessions has no high and no low,
+    and the answer must be "no data", not a zero or Friday's close relabelled.
+
+    ``final`` marks the week closed at Saturday 18:00 (Ethiopian). A final row
+    is never overwritten - not by a later refresh, not by a restart.
+    """
+
+    instrument: str
+    #: ISO date of the Monday that opens the week.
+    week_start: str
+    high: float
+    low: float
+    #: When the extreme actually printed, when the bars carried it.
+    high_at: datetime | None = None
+    low_at: datetime | None = None
+    sessions: int = 0
+    final: bool = False
+    refreshed_at: datetime | None = None
+
+
 class Database:
     """Async SQLite repository with encrypted secret settings."""
 
@@ -199,6 +225,31 @@ class Database:
 
             CREATE INDEX IF NOT EXISTS idx_answer_logs_created_at
                 ON answer_logs (created_at DESC);
+
+            -- "Highest/lowest price this week" answered without asking the
+            -- broker. One row per instrument per calendar week, written by the
+            -- warm-up pass ahead of the question, so the hot path is an indexed
+            -- read instead of an access-point discovery plus a candle fetch.
+            --
+            -- ``final`` is the Saturday-18:00 fact, not a note: once a week is
+            -- closed its numbers must never move again, and the upsert below
+            -- refuses to touch a final row - the rule is enforced by SQLite, so
+            -- a late refresh or a second process cannot quietly rewrite history.
+            CREATE TABLE IF NOT EXISTS weekly_extremes (
+                instrument TEXT NOT NULL,
+                week_start TEXT NOT NULL,
+                high REAL NOT NULL,
+                low REAL NOT NULL,
+                high_at TEXT,
+                low_at TEXT,
+                sessions INTEGER NOT NULL DEFAULT 0,
+                final INTEGER NOT NULL DEFAULT 0,
+                refreshed_at TEXT NOT NULL,
+                PRIMARY KEY (instrument, week_start)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_weekly_extremes_week
+                ON weekly_extremes (week_start);
             """
         )
         await self.conn.commit()
@@ -522,6 +573,140 @@ class Database:
         await self.conn.commit()
         return cursor.rowcount > 0
 
+    # -- weekly extremes (the Forex fast path) ------------------------------
+
+    async def save_week_extremes(self, rows: list[WeekExtreme]) -> int:
+        """Upsert week extremes, refusing to touch a week that is already final.
+
+        The ``WHERE`` on the conflict clause is the important part. It makes the
+        "Saturday 18:00 then never again" rule a property of the storage layer
+        rather than a convention the caller has to remember: a refresh that runs
+        a minute late, a restart, or a second writer cannot move a closed week's
+        numbers. Returns how many rows were actually written.
+        """
+        if not rows:
+            return 0
+        written = 0
+        for row in rows:
+            cursor = await self.conn.execute(
+                """
+                INSERT INTO weekly_extremes (
+                    instrument, week_start, high, low,
+                    high_at, low_at, sessions, final, refreshed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(instrument, week_start) DO UPDATE SET
+                    high = excluded.high,
+                    low = excluded.low,
+                    high_at = excluded.high_at,
+                    low_at = excluded.low_at,
+                    sessions = excluded.sessions,
+                    final = excluded.final,
+                    refreshed_at = excluded.refreshed_at
+                WHERE weekly_extremes.final = 0
+                """,
+                (
+                    row.instrument,
+                    row.week_start,
+                    float(row.high),
+                    float(row.low),
+                    _iso(row.high_at),
+                    _iso(row.low_at),
+                    int(row.sessions),
+                    1 if row.final else 0,
+                    _iso(row.refreshed_at or datetime.now(UTC)),
+                ),
+            )
+            written += cursor.rowcount if cursor.rowcount > 0 else 0
+        await self.conn.commit()
+        return written
+
+    async def week_extremes(
+        self, instruments: list[str], *, week_start: str
+    ) -> dict[str, WeekExtreme]:
+        """The stored rows for ``instruments`` in one week, keyed by instrument.
+
+        One query for the whole list, not one per instrument: the warm-up and
+        the hot path both ask for a set, and a per-instrument loop here would
+        reintroduce the round-trip cost the cache exists to remove.
+        """
+        if not instruments:
+            return {}
+        placeholders = ",".join("?" for _ in instruments)
+        cursor = await self.conn.execute(
+            f"""
+            SELECT instrument, week_start, high, low, high_at, low_at,
+                   sessions, final, refreshed_at
+            FROM weekly_extremes
+            WHERE week_start = ? AND instrument IN ({placeholders})
+            """,  # noqa: S608 - placeholders are generated, values are bound
+            (week_start, *instruments),
+        )
+        found: dict[str, WeekExtreme] = {}
+        for row in await cursor.fetchall():
+            found[str(row["instrument"])] = WeekExtreme(
+                instrument=str(row["instrument"]),
+                week_start=str(row["week_start"]),
+                high=float(row["high"]),
+                low=float(row["low"]),
+                high_at=_parse_iso(row["high_at"]),
+                low_at=_parse_iso(row["low_at"]),
+                sessions=int(row["sessions"]),
+                final=bool(row["final"]),
+                refreshed_at=_parse_iso(row["refreshed_at"]),
+            )
+        return found
+
+    async def week_is_final(self, week_start: str) -> bool:
+        """True when every stored row for this week is marked final.
+
+        Used by the warmer to decide whether the week that just closed still
+        needs its final pass. "Every row" rather than "any row": a half-written
+        week is not final, and the pass that finishes it is cheap.
+        """
+        cursor = await self.conn.execute(
+            """
+            SELECT COUNT(*) AS total,
+                   SUM(CASE WHEN final = 1 THEN 1 ELSE 0 END) AS final_rows
+            FROM weekly_extremes WHERE week_start = ?
+            """,
+            (week_start,),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return False
+        total = int(row["total"] or 0)
+        return total > 0 and int(row["final_rows"] or 0) == total
+
+    async def week_extremes_state(self) -> dict[str, Any]:
+        """How much of the cache is populated, for ``/diag`` and the dashboard.
+
+        Warm-up is invisible otherwise: a bot whose cache never filled looks
+        exactly like a bot that has simply not been asked anything yet, and the
+        owner is told to wait for a fix that is not running.
+        """
+        cursor = await self.conn.execute(
+            """
+            SELECT COUNT(DISTINCT instrument) AS instruments,
+                   COUNT(DISTINCT week_start) AS weeks,
+                   SUM(CASE WHEN final = 1 THEN 1 ELSE 0 END) AS final_weeks,
+                   MAX(refreshed_at) AS newest,
+                   MIN(refreshed_at) AS oldest
+            FROM weekly_extremes
+            """
+        )
+        row = await cursor.fetchone()
+        week_cursor = await self.conn.execute(
+            "SELECT DISTINCT week_start FROM weekly_extremes ORDER BY week_start DESC"
+        )
+        weeks = [str(r["week_start"]) for r in await week_cursor.fetchall()]
+        return {
+            "instruments": int(row["instruments"] or 0) if row else 0,
+            "weeks": weeks,
+            "final_weeks": int(row["final_weeks"] or 0) if row else 0,
+            "last_refreshed_at": _parse_iso(row["newest"]) if row else None,
+            "oldest_refreshed_at": _parse_iso(row["oldest"]) if row else None,
+        }
+
     async def toggle_group_enabled(self, chat_id: int) -> GroupConfig | None:
         group = await self.get_group(chat_id)
         if not group:
@@ -734,3 +919,25 @@ class Database:
             restored_groups += 1
 
         return len(settings_dump), restored_groups
+
+
+def _iso(moment: datetime | None) -> str | None:
+    """Store a timestamp as UTC ISO-8601, or ``NULL`` for "unknown"."""
+    if moment is None:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return moment.astimezone(UTC).isoformat()
+
+
+def _parse_iso(raw: Any) -> datetime | None:
+    """Read a timestamp back, tolerating ``NULL`` and old non-ISO rows."""
+    if not raw:
+        return None
+    try:
+        moment = datetime.fromisoformat(str(raw))
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return moment
