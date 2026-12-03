@@ -1118,3 +1118,143 @@ async def test_the_engine_answers_a_week_question_without_touching_the_feed(
     finally:
         await engine.close()
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_the_loop_runs_the_frozen_pass_at_six_pm_not_hours_later(
+    monkeypatch, tmp_path
+) -> None:
+    """The requirement in one test: at 18:00 the stored data is finalised *then*.
+
+    The chain that has to hold: the last pass before the cut-off writes the week
+    as not-final (it is still being traded). At 18:00 the loop asks the database
+    whether that week is final, hears "no", and must therefore wake immediately
+    and run the pass that freezes it - not sleep to Monday and leave the closed
+    week unpublished for two days.
+    """
+    from qna_bot.ai.market import WeekExtremesResult
+    from qna_bot.ai.week_cache import WeekCacheWarmer
+    from qna_bot.storage.database import WeekExtreme
+
+    db = await _db(tmp_path)
+    await db.save_week_extremes(
+        [
+            WeekExtreme(
+                instrument="XAUUSD",
+                week_start="2026-11-16",
+                high=4211.5,
+                low=4150.25,
+                sessions=5,
+                # Exactly what the 17:55 pass would have written.
+                final=False,
+                refreshed_at=SATURDAY_BEFORE_CUTOFF,
+            )
+        ]
+    )
+
+    class _Feed:
+        def __init__(self) -> None:
+            self.passes = 0
+
+        async def refresh_week_extremes(self, database):
+            self.passes += 1
+            # This is the pass the warmer runs at 18:00. The feed writes the week
+            # as final because it is, by then, closed.
+            await database.save_week_extremes(
+                [
+                    WeekExtreme(
+                        instrument="XAUUSD",
+                        week_start="2026-11-16",
+                        high=4211.5,
+                        low=4150.25,
+                        sessions=5,
+                        final=True,
+                        refreshed_at=SATURDAY_AT_CUTOFF,
+                    )
+                ]
+            )
+            return WeekExtremesResult(stored=1, weeks=2)
+
+    feed = _Feed()
+    warmer = WeekCacheWarmer(feed, db, interval_seconds=300.0, startup_delay=0.0)
+    try:
+        _freeze_week_window(monkeypatch, SATURDAY_AT_CUTOFF)
+
+        # 18:00, and the week is still marked open: the loop must not sleep.
+        assert await warmer._sleep_seconds() == 1.0
+        assert await db.week_is_final("2026-11-16") is False
+
+        # So it refreshes, and the pass freezes the week.
+        await warmer._refresh_once()
+        assert feed.passes == 1
+        assert await db.week_is_final("2026-11-16") is True
+
+        # Only now - with the week final - does it stand down until Monday.
+        delay = await warmer._sleep_seconds()
+        assert delay > 20 * 3600  # Saturday 18:00 -> Monday 00:00
+
+        # And the stored numbers survived that pass unchanged.
+        row = (await db.week_extremes(["XAUUSD"], week_start="2026-11-16"))["XAUUSD"]
+        assert row.high == pytest.approx(4211.5)
+        assert row.low == pytest.approx(4150.25)
+        assert row.final is True
+    finally:
+        await warmer.stop()
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_a_sunday_start_up_still_freezes_the_week_that_just_closed(
+    monkeypatch, tmp_path
+) -> None:
+    """A bot that was asleep through 18:00 must publish the week on first pass.
+
+    Nothing wrote a row before the cut-off, so the loop sees "not final" and
+    runs a pass - and that pass must mark the week final, or week questions on
+    Sunday would keep hitting the live feed and the stored data would never be
+    frozen at all.
+    """
+    from qna_bot.ai.market import WeekExtremesResult
+    from qna_bot.ai.week_cache import WeekCacheWarmer
+    from qna_bot.storage.database import WeekExtreme
+
+    sunday = datetime(2026, 11, 22, 9, 0, tzinfo=UTC)  # Sunday 12:00 local
+    _freeze_week_window(monkeypatch, sunday)
+    db = await _db(tmp_path)
+
+    class _Feed:
+        def __init__(self) -> None:
+            self.passes = 0
+
+        async def refresh_week_extremes(self, database):
+            self.passes += 1
+            monday = week_window.current_week()[0]
+            await database.save_week_extremes(
+                [
+                    WeekExtreme(
+                        instrument="XAUUSD",
+                        week_start=monday.isoformat(),
+                        high=4211.5,
+                        low=4150.25,
+                        sessions=5,
+                        # Computed *now*, which is what the real feed does.
+                        final=week_window.week_is_closed(monday),
+                        refreshed_at=sunday,
+                    )
+                ]
+            )
+            return WeekExtremesResult(stored=1, weeks=2)
+
+    feed = _Feed()
+    warmer = WeekCacheWarmer(feed, db, interval_seconds=300.0, startup_delay=0.0)
+    try:
+        # Sunday, nothing stored: the loop must run a pass now, not sleep.
+        assert await warmer._sleep_seconds() == 1.0
+        await warmer._refresh_once()
+        assert feed.passes == 1
+        assert await db.week_is_final("2026-11-16") is True
+        # Only now does it stand down to Monday's open.
+        assert await warmer._sleep_seconds() > 12 * 3600
+    finally:
+        await warmer.stop()
+        await db.close()

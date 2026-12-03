@@ -169,7 +169,13 @@ class WeekCacheWarmer:
         Any failure reads as "not final": one extra pass costs a few seconds,
         whereas wrongly believing a week is final costs the whole cache.
         """
-        monday, _ = week_window.previous_week()
+        # The week that just closed is ``current_week`` - not ``previous_week``.
+        # With the owner's freeze rule, the closed week keeps serving as "this
+        # week" until Monday, so ``previous_week`` is a *different*, already-final
+        # week: probing it always answered "yes, final", the loop concluded there
+        # was nothing to do, and slept to Monday without ever running the pass
+        # that publishes the week it had just closed.
+        monday, _ = week_window.current_week()
         checker = getattr(self._db, "week_is_final", None)
         if checker is None:
             return True
