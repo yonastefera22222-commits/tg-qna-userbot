@@ -69,17 +69,18 @@ def week_open(monday: date) -> datetime:
 def current_week(now: datetime | None = None) -> tuple[date, datetime]:
     """``(monday, close)`` for the week "this week" means right now.
 
-    Saturday evening and Sunday are the awkward part, and the owner's rule
-    settles it: at Saturday 18:00 the current week ends and the next one starts.
-    So from 18:00 onward the answer is the **next** Monday - a week with no
-    sessions in it yet - and the week that just closed becomes "last week",
-    where its final numbers still live. That keeps exactly one meaning per
-    phrase, and means a closed week is never recomputed.
+    Saturday evening and Sunday are the awkward part, and the owner settled
+    them: once Saturday 18:00 passes, the week that just ended **keeps being
+    "this week"** until Monday. Its numbers are final and are served unchanged;
+    nobody reading "the high this week" at 19:00 on a Saturday expects to be
+    told there is no data because a new week has not started trading yet.
+
+    The companion rule is in :func:`previous_week`: while a closed week is still
+    serving as "this week", "last week" steps back one more week, so the two
+    phrases never describe the same seven days.
     """
     moment = owner_now(now)
     monday = week_start(moment.date())
-    if moment >= week_close(monday):
-        monday += timedelta(days=7)
     return monday, week_close(monday)
 
 
@@ -98,7 +99,14 @@ def is_week_closed(now: datetime | None = None) -> bool:
 
 
 def previous_week(now: datetime | None = None) -> tuple[date, datetime]:
-    """``(monday, close)`` for the week before the one :func:`current_week` names."""
+    """``(monday, close)`` for the week before the one "this week" names.
+
+    Exactly one week back, in every state - which is only true because
+    :func:`current_week` keeps the closed week serving as "this week". After the
+    cut-off the two phrases stay adjacent instead of overlapping: "this week" is
+    the week that just ended, "last week" is the one before it. Rolling "this
+    week" forward at 18:00 would have made both mean the same seven days.
+    """
     monday = current_week(now)[0] - timedelta(days=7)
     return monday, week_close(monday)
 

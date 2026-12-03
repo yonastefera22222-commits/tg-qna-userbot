@@ -123,17 +123,36 @@ def test_the_week_runs_monday_to_saturday_evening() -> None:
     assert close.astimezone(UTC).hour == 15
 
 
-def test_after_the_cut_off_this_week_is_the_next_one_and_the_closed_one_is_last() -> None:
-    """The only reading with one meaning per phrase.
+def test_after_the_cut_off_this_week_keeps_the_week_that_just_closed() -> None:
+    """Frozen, by the owner's choice: the closed week is still "this week".
 
-    At Saturday 18:00 the week ends on the owner's rule, so "this week" becomes
-    the incoming Monday and the week that just finished is "last week" - where
-    its final numbers are still served.
+    Nobody reading "the high this week" at 19:00 on a Saturday expects to be
+    told there is no data because the incoming Monday has not traded yet. The
+    numbers are final and stay published.
     """
     monday, _ = week_window.current_week(SATURDAY_AT_CUTOFF)
-    assert monday.isoformat() == "2026-11-23"
-    last_monday, _ = week_window.previous_week(SATURDAY_AT_CUTOFF)
-    assert last_monday.isoformat() == "2026-11-16"
+    assert monday.isoformat() == "2026-11-16"
+    assert week_window.is_week_closed(SATURDAY_AT_CUTOFF) is True
+    # The frozen week does not roll over until Monday actually opens.
+    assert week_window.current_week(SATURDAY_AFTER_CUTOFF)[0].isoformat() == "2026-11-16"
+
+
+def test_the_two_phrases_never_share_a_week_while_this_week_is_frozen() -> None:
+    """The frozen design only holds if "last week" stays adjacent, not equal.
+
+    Freezing "this week" at the cut-off is what makes this come out right: the
+    two phrases stay one week apart instead of collapsing onto the same days.
+    """
+    for now in (SATURDAY_BEFORE_CUTOFF, SATURDAY_AT_CUTOFF, SATURDAY_AFTER_CUTOFF):
+        this_monday = week_window.current_week(now)[0]
+        last_monday = week_window.previous_week(now)[0]
+        assert last_monday == this_monday - timedelta(days=7)
+    # Concretely on the Saturday of 16-21 Nov: this week is 16 Nov, last is 9 Nov.
+    assert week_window.current_week(SATURDAY_AT_CUTOFF)[0].isoformat() == "2026-11-16"
+    assert week_window.previous_week(SATURDAY_AT_CUTOFF)[0].isoformat() == "2026-11-09"
+    # And on Monday both roll together, which is the non-frozen case.
+    monday = datetime(2026, 11, 23, 6, 0, tzinfo=UTC)
+    assert week_window.previous_week(monday)[0].isoformat() == "2026-11-16"
 
 
 def test_an_hour_before_the_cut_off_the_week_is_still_the_open_one() -> None:
@@ -636,13 +655,13 @@ async def test_a_window_with_no_sessions_is_still_no_answer(monkeypatch, tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_an_open_week_is_not_answered_from_an_empty_cache_row(
+async def test_a_closed_week_answers_from_its_final_row_after_the_cut_off(
     monkeypatch, tmp_path
 ) -> None:
-    """After the cut-off, "this week" is the new Monday - which has no data yet.
+    """The frozen week is the whole point of the cut-off: it keeps answering.
 
-    Answering it with the closed week's number would be the exact lie the old
-    code was careful to avoid.
+    And it answers from the *stored* row, not from the live feed, even though a
+    Monday with no sessions exists to be confused with it.
     """
     from qna_bot.storage.database import WeekExtreme
 
@@ -655,27 +674,36 @@ async def test_an_open_week_is_not_answered_from_an_empty_cache_row(
                 week_start="2026-11-16",
                 high=4211.5,
                 low=4150.25,
-                high_at=None,
-                low_at=None,
                 sessions=5,
                 final=True,
                 refreshed_at=SATURDAY_AT_CUTOFF,
-            )
+            ),
+            WeekExtreme(
+                instrument="XAUUSD",
+                week_start="2026-11-09",
+                high=4300.0,
+                low=4100.0,
+                sessions=5,
+                final=True,
+                refreshed_at=SATURDAY_AT_CUTOFF,
+            ),
         ]
     )
     fake = FakeExness(instruments=["XAUUSD"], candles={"D1:XAUUSD": []})
     feed = _feed(fake)
     try:
-        answer = await feed.period_answer(
+        this_week = await feed.period_answer(
             parse_period_query("gold highest price this week"), db=db
         )
-        assert answer is None
-        # ...but last week still answers, and answers with the closed numbers.
-        last = await feed.period_answer(
+        assert this_week is not None
+        assert this_week.high == pytest.approx(4211.5)
+
+        last_week = await feed.period_answer(
             parse_period_query("gold highest price last week"), db=db
         )
-        assert last is not None
-        assert last.high == pytest.approx(4211.5)
+        assert last_week is not None
+        assert last_week.high == pytest.approx(4300.0)
+        assert fake.calls == []
     finally:
         await feed.close()
         await db.close()
@@ -751,7 +779,7 @@ def test_a_closed_and_final_week_sleeps_until_monday() -> None:
     from qna_bot.ai.week_cache import next_wake
 
     delay, reason = next_wake(SATURDAY_AFTER_CUTOFF, closed_week_final=True)
-    assert reason.startswith("week closed")
+    assert reason.startswith("week final")
     # Saturday 22:00 local -> Monday 00:00 local, plus the grace second(s).
     assert delay == pytest.approx((26 * 3600) + 30, abs=60)
 

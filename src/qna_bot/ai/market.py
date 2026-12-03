@@ -1004,6 +1004,11 @@ class MarketFeed:
         previous week is what "last week" means, and it is the one whose numbers
         must be final; computing it only on demand would put a network fetch
         back on a question that is asked constantly.
+
+        After Saturday 18:00 Ethiopian time the week that just ended keeps
+        serving as "this week", and its rows are not rewritten: a final row is
+        frozen by the database, so the last pass before the cut-off is what
+        publishes it.
         """
         started = time.perf_counter()
         result = WeekExtremesResult()

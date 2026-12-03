@@ -13,7 +13,10 @@ The schedule is deliberately dumb and robust rather than clever:
 * at the cut-off, run one final pass so the closed week is marked final (its
   numbers are then frozen by the database itself, not by this loop's memory);
 * after that, sleep until the next Monday 00:00 Ethiopian, because a closed week
-  cannot change and an empty new one has nothing to compute.
+  cannot change. The week that just closed keeps answering as "this week" until
+  Monday - the owner's choice - so there is deliberately nothing to refresh in
+  the gap, and deriving the boundary from ``current_week()`` here would refresh
+  an empty Monday every five minutes for two days.
 
 The decision of *when* to wake is a pure function so it can be tested without
 waiting for a Saturday or sleeping for two days.
@@ -23,7 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from . import week_window
 
@@ -63,20 +66,28 @@ def next_wake(
     """
     moment = week_window.owner_now(now)
     monday, close = week_window.current_week(now)
-    opens = week_window.week_open(monday)
 
-    if moment < opens:
-        # The weekend gap: the old week is closed, the new one has not begun.
-        if not closed_week_final:
-            return 0.0, "finalising the closed week"
-        return max(1.0, (opens - moment).total_seconds() + BOUNDARY_GRACE_SECONDS), (
-            "week closed; waiting for Monday"
-        )
+    if moment < close:
+        # An open week: refresh regularly, but stop at the cut-off rather than
+        # sleeping through it - the last pass before 18:00 is the one that
+        # decides the closed week's final numbers.
+        until_close = (close - moment).total_seconds()
+        return max(0.0, min(REFRESH_INTERVAL_SECONDS, until_close)), "open week"
 
-    # An open week: refresh regularly, but stop at the cut-off rather than
-    # sleeping through it.
-    until_close = (close - moment).total_seconds()
-    return max(0.0, min(REFRESH_INTERVAL_SECONDS, until_close)), "open week"
+    # Past the cut-off. What is left to do is freeze the week that just ended.
+    if not closed_week_final:
+        return 0.0, "finalising the closed week"
+
+    # Nothing to compute until Monday. Note that the week being frozen is still
+    # what "this week" means, so there is no new week to warm - deriving the
+    # boundary from current_week() here would treat the weekend as an open week
+    # and refresh an empty Monday every five minutes for two days.
+    next_open = week_window.week_open(
+        week_window.week_start(moment.date()) + timedelta(days=7)
+    )
+    return max(1.0, (next_open - moment).total_seconds() + BOUNDARY_GRACE_SECONDS), (
+        "week final; waiting for Monday"
+    )
 
 
 class WeekCacheWarmer:
