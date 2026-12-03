@@ -46,6 +46,13 @@ STARTUP_DELAY_SECONDS = 15.0
 #: inside the warm-up sees the new week and not a clock a millisecond early.
 BOUNDARY_GRACE_SECONDS = 30.0
 
+#: How long to wait before retrying a pass that ran at the cut-off but still
+#: could not publish the closed week (no Exness credentials yet, a transient
+#: outage, a broker holiday with no sessions). Short enough to recover within
+#: minutes, long enough that a permanent condition is a slow poll rather than a
+#: loop that hammers the broker all weekend.
+FINALISE_RETRY_SECONDS = 60.0
+
 
 def next_wake(
     now: datetime | None = None,
@@ -152,9 +159,13 @@ class WeekCacheWarmer:
         delay, reason = next_wake(
             closed_week_final=await self._closed_week_is_final()
         )
-        # A fast loop must not spin: never sleep less than a second.
         if delay <= 0:
-            return 1.0
+            # "Wake immediately" means run one pass now. If that pass cannot
+            # finalise the week either, backing off keeps the retry from becoming
+            # a busy loop: a bot with no credentials, or a broker holiday with no
+            # sessions to store, would otherwise fetch nothing every second for
+            # the whole weekend.
+            return FINALISE_RETRY_SECONDS
         if reason.startswith("open week"):
             delay = min(delay, self._interval_seconds)
         return max(1.0, delay)
