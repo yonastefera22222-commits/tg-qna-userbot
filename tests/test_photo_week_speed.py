@@ -61,6 +61,29 @@ def _freeze(monkeypatch, moment: datetime) -> None:
     monkeypatch.setattr(week_window, "datetime", _Frozen)
 
 
+def _settings_loader():
+    async def load() -> dict:
+        return exness_settings()
+
+    return load
+
+
+def _quote_payload(price: float) -> list[dict]:
+    """Three M1 candles ending a minute ago, as a live-quote read expects."""
+    now = datetime.now(UTC)
+    return [
+        {
+            "time": (now - timedelta(minutes=3 - idx)).isoformat(),
+            "open": price - 0.2,
+            "high": price + 0.1,
+            "low": price - 0.3,
+            "close": price,
+            "volume": 100.0,
+        }
+        for idx in range(3)
+    ]
+
+
 def _feed(fake: FakeExness) -> MarketFeed:
     async def load() -> dict:
         return exness_settings()
@@ -540,3 +563,147 @@ async def test_a_week_question_about_the_index_is_answered_from_the_cache(
     finally:
         await feed.close()
         await db.close()
+
+
+# ---------------------------------------------------------------------------
+# The bare phrase: "us tech 100", nothing else
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "us tech 100",
+        "US Tech 100",
+        "us tech 100?",
+        "USTEC",
+        "ustec?",
+        "us tech",
+        "us tech 100 index",
+        "US 100",
+        "nas100",
+    ],
+)
+def test_the_bare_phrase_alone_is_a_price_question(text: str) -> None:
+    """"us tech 100" on its own asks for the price. That is all it can mean.
+
+    Typed into a giveaway group with no other words, the phrase names one
+    instrument and asks for its level - exactly what "us tech 100 price?" or
+    "us tech 100 now?" mean. Before this it matched no price pattern, so it fell
+    through to a model and answered something other than the number.
+    """
+    from qna_bot.ai.market import asks_for_quote, instruments_in
+
+    assert instruments_in(text) == ["USTEC"]
+    assert asks_for_quote(text) is True
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # A bare *pair* is a price request too - it is how a trader types one.
+        "eurusd",
+        "GBPJPY",
+        "xauusd",
+        "gold",
+        "BTC",
+        "usoil",
+        "USOIL",
+    ],
+)
+def test_a_bare_instrument_name_is_a_price_question(text: str) -> None:
+    from qna_bot.ai.market import asks_for_quote
+
+    assert asks_for_quote(text) is True
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Still not a price question: these need reasoning, not a number.
+        "US tech 100 prediction",
+        "us tech 100 analysis",
+        "why did us tech 100 fall",
+        "us tech 100 buy or sell",
+        "us tech 100 support and resistance",
+        "us tech 100 price prediction",
+        # Meant as a definition, not a quote.
+        "what is us tech 100",
+        "what does us tech 100 mean",
+        "us tech 100 lot size",
+        "us tech 100 spread",
+    ],
+)
+def test_a_bare_name_does_not_swallow_questions_that_need_reasoning(text: str) -> None:
+    from qna_bot.ai.market import asks_for_quote
+
+    assert asks_for_quote(text) is False
+
+
+def test_every_bare_name_in_the_feed_list_is_recognised_as_a_price_question() -> None:
+    """The rule has to hold for the whole chart list, not just the indices.
+
+    A name the bot can quote but will not answer bare is a name that silently
+    takes the slow path - which is exactly the complaint that started this.
+    """
+    from qna_bot.ai.market import FEEDABLE_INSTRUMENTS, asks_for_quote, instruments_in
+
+    failures = [
+        symbol
+        for symbol in sorted(FEEDABLE_INSTRUMENTS)
+        if instruments_in(symbol) != [symbol] or asks_for_quote(symbol) is not True
+    ]
+    assert failures == [], f"bare names not answered as prices: {failures}"
+
+
+@pytest.mark.asyncio
+async def test_asking_the_bare_phrase_answers_with_the_number(monkeypatch, tmp_path) -> None:
+    """End to end: no model call, the index's level posted as the answer."""
+    from qna_bot.ai.engine import AIEngine
+
+    _freeze(monkeypatch, THURSDAY)
+    fake = FakeExness(
+        instruments=["USTEC"],
+        candles={"M1:USTEC": _quote_payload(24_512.75)},
+    )
+    engine = AIEngine(market_feed=_feed(fake))
+    engine.attach_market_settings(_settings_loader())
+    try:
+        result = await engine.answer_question(
+            text="us tech 100",
+            forex_group=True,
+            answer_style="giveaway",
+            primary_provider="groq",
+            primary_model="openai/gpt-oss-120b",
+            provider_keys={"groq": "gsk_test"},
+            local_math_enabled=True,
+        )
+        assert result.provider == "local_market"
+        assert result.model == "exness-quote"
+        assert "24512" in result.answer or "24,512" in result.answer
+        assert fake.calls, "a quote read should have happened"
+    finally:
+        await engine.close()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "US 100",
+        "us 100",
+        "US 100 index",
+        "US 30",
+        "US 500",
+        "US 2000",
+        "S&P 500",
+    ],
+)
+def test_a_spaced_index_name_is_recognised(text: str) -> None:
+    """"US 100" is how people type it; the table only had the unspaced form.
+
+    `normalise_instrument` handled it, but `instruments_in` - the function every
+    fast path actually uses - did not, so the question fell through to a model.
+    """
+    from qna_bot.ai.market import instruments_in
+
+    assert len(instruments_in(text)) == 1, text
