@@ -40,7 +40,14 @@ REFRESH_INTERVAL_SECONDS = 300.0
 
 #: Let the process finish booting, connecting Telegram and settling before
 #: spending its first few seconds on market history.
-STARTUP_DELAY_SECONDS = 15.0
+#:
+#: Raised from 15 s after a group sync failed with Telethon's "Request was
+#: unsuccessful 6 time(s)" minutes after a fresh login. This warm-up is the only
+#: new network work in the process and it shares one event loop - and on a free
+#: host one CPU - with the userbot's MTProto connection. A background
+#: optimisation must never be the reason a login or a sync fails, so it now
+#: waits long enough for both to finish.
+STARTUP_DELAY_SECONDS = 45.0
 
 #: Wake a moment after a boundary rather than exactly on it, so the comparison
 #: inside the warm-up sees the new week and not a clock a millisecond early.
@@ -145,8 +152,11 @@ class WeekCacheWarmer:
     # -- the loop -------------------------------------------------------
     async def _run(self) -> None:
         try:
-            if self._startup_delay > 0:
-                await asyncio.sleep(self._startup_delay)
+            delay = self._startup_delay
+            if delay > 0 and await self._wait_for_market_credentials(delay):
+                delay = 0.0
+            if delay > 0:
+                await asyncio.sleep(delay)
             while True:
                 await self._refresh_once()
                 await asyncio.sleep(await self._sleep_seconds())
@@ -154,6 +164,38 @@ class WeekCacheWarmer:
             raise
         except Exception as exc:  # noqa: BLE001 - never let a warm-up kill the bot
             logger.warning("Week cache warmer stopped unexpectedly: %s", exc)
+
+    async def _wait_for_market_credentials(self, deadline_seconds: float) -> bool:
+        """Wait out the quiet period, returning early once the market is usable.
+
+        The startup delay exists so a boot-time burst does not land on the same
+        event loop as the login and the first group sync. But a bot with no
+        Exness credentials has nothing to fetch at all - and that is exactly the
+        state a fresh install is in right after logging in and saving an AI key.
+        In that case there is no reason to hold the loop for the full delay; the
+        first pass can run early, find no credentials in one database read and
+        stand down.
+
+        Returns True when it finished early.
+        """
+        started = asyncio.get_running_loop().time()
+        configured = getattr(self._feed, "configured", None)
+        while True:
+            elapsed = asyncio.get_running_loop().time() - started
+            if elapsed >= deadline_seconds:
+                return False
+            await asyncio.sleep(min(5.0, max(0.0, deadline_seconds - elapsed)))
+            if configured is None:
+                return False
+            try:
+                if not await configured():
+                    logger.info(
+                        "Week cache warmer: no Exness credentials yet; not "
+                        "starting market work during boot."
+                    )
+                    return True
+            except Exception:  # noqa: BLE001 - a probe must never break the loop
+                return False
 
     async def _sleep_seconds(self) -> float:
         delay, reason = next_wake(
@@ -197,6 +239,13 @@ class WeekCacheWarmer:
 
     async def _refresh_once(self) -> None:
         try:
+            # Yield first. Everything this pass does is background work; letting
+            # the loop drain whatever is already queued - a login, a group sync,
+            # an answer waiting to be posted - costs one scheduling round and
+            # keeps a boot-time burst from delaying someone else's request.
+            await asyncio.sleep(0)
             self.last_result = await self._feed.refresh_week_extremes(self._db)
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:  # noqa: BLE001 - a warm-up must never break the bot
             logger.warning("Week cache warm-up failed: %s", exc)
