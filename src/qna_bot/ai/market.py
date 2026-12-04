@@ -250,12 +250,13 @@ _PAIR_TOKEN_RE = re.compile(_TICKER_START + r"([A-Z]{3})\s*[/\-]?\s*([A-Z]{3})" 
 _INDEX_PHRASES: dict[str, str] = {
     "us tech 100": "USTEC", "us tech": "USTEC", "us tech 100 index": "USTEC",
     "nasdaq 100": "USTEC", "nasdaq": "USTEC", "ustech": "USTEC", "ustec": "USTEC",
-    "nas100": "USTEC", "us100": "USTEC", "ndx": "USTEC",
+    "nas100": "USTEC", "us100": "USTEC", "us 100": "USTEC", "ndx": "USTEC",
     "s&p 500": "US500", "s&p500": "US500", "spx500": "US500", "sp500": "US500",
-    "s&p": "US500", "spx": "US500", "us500": "US500",
+    "s&p": "US500", "spx": "US500", "us500": "US500", "us 500": "US500",
     "dow jones": "US30", "dow 30": "US30", "dj30": "US30", "ws30": "US30",
-    "us30": "US30", "djia": "US30",
+    "us30": "US30", "djia": "US30", "us 30": "US30",
     "russell 2000": "US2000", "russell": "US2000", "us2000": "US2000",
+    "us 2000": "US2000",
     "dax 40": "GER40", "dax40": "GER40", "dax": "GER40", "ger40": "GER40",
     "de40": "GER40", "ger30": "GER40", "de30": "GER40",
     "ftse 100": "UK100", "ftse100": "UK100", "ftse": "UK100", "uk100": "UK100",
@@ -685,6 +686,17 @@ _QUOTE_INTENT_RES = (
 )
 
 
+#: Wrapper words a poster may type around a bare instrument name without adding
+#: a question: "us tech 100 chart", "the gold price?", "USTEC level". Stripped
+#: before the bare-name test, so the test itself only has to recognise one thing
+#: - that nothing but the name is left.
+_BARE_NAME_NOISE_RE = re.compile(
+    r"\b(?:the|please|pls|so|and|price|rate|quote|level|value|chart|now|today|"
+    r"current|live|spot|market)\b",
+    re.IGNORECASE,
+)
+
+
 def asks_for_quote(text: str) -> bool:
     """True when the question is *only* "what is the price right now".
 
@@ -692,10 +704,80 @@ def asks_for_quote(text: str) -> bool:
     makes a price question as fast as the local arithmetic. The test is kept
     strict on purpose: a question that also asks *why* or *where next* needs
     reasoning, so it falls through to the normal path.
+
+    A *bare instrument name* counts. "us tech 100" typed into a group, with
+    nothing else, has exactly one possible meaning - show the level - and it is
+    how a trader types it. It used to match none of the price patterns above, so
+    it skipped the fast path entirely and went to a model, which is why the bare
+    phrase behaved differently from "us tech 100 price?". The rule is safe: it
+    only fires when nothing but the name is left, so "us tech 100 prediction"
+    and "us tech 100 buy or sell" still reach a model.
     """
     if not text or len(text) > 160:
         return False
-    return any(pattern.search(text) for pattern in _QUOTE_INTENT_RES)
+    if any(pattern.search(text) for pattern in _QUOTE_INTENT_RES):
+        return True
+    return _is_bare_instrument_name(text)
+
+
+def _all_names_for(instrument: str) -> list[str]:
+    """Every phrase the bot accepts for ``instrument``, longest first.
+
+    Built from the tables that already decide what a name *means* - the spoken
+    index/oil phrases, the broker aliases, the nicknames and the bare metals
+    tokens - so a name added to any of them is recognised on its own too.
+    """
+    from .exness import _ALIAS_TO_INSTRUMENT  # noqa: PLC0415 - avoids a cycle
+
+    tokens = {instrument.lower()}
+    tokens.update(
+        phrase for phrase, canonical in _INDEX_PHRASES.items() if canonical == instrument
+    )
+    tokens.update(
+        alias.lower()
+        for alias, canonical in _ALIAS_TO_INSTRUMENT.items()
+        if canonical == instrument
+    )
+    tokens.update(
+        short.lower() for short, canonical in _SHORTHAND.items() if canonical == instrument
+    )
+    # The bare-metal tokens ("XAU", "XAG") and the plain base symbol of a crypto
+    # pair ("BTC" for BTCUSD) are matched by the token regexes rather than a
+    # table, so they are derived from the instrument itself.
+    base = instrument.upper()
+    for token, canonical in _METALS.items():
+        if canonical == instrument:
+            tokens.add(token.lower())
+    if base.endswith("USD") and len(base) == 6 and base[:3] in _CRYPTO_NAMES:
+        tokens.add(base[:3].lower())
+    return sorted(tokens, key=len, reverse=True)
+
+
+def _is_bare_instrument_name(text: str) -> bool:
+    """True when the message is one instrument name and nothing else.
+
+    The test is subtractive rather than a whitelist: every name the bot accepts
+    for the instrument is removed from the message, and whatever is left must
+    contain no word. That way a new alias is handled by being added to the table
+    that already defines it - not by remembering to update this function - and a
+    word the bot does not know about always counts as "saying something", which
+    keeps "us tech 100 prediction" on the slow path.
+    """
+    instruments = instruments_in(text)
+    if len(instruments) != 1:
+        return False
+    instrument = instruments[0]
+
+    cleaned = _BARE_NAME_NOISE_RE.sub(" ", text)
+    cleaned = re.sub(r"[^A-Za-z0-9]+", " ", cleaned)
+    for token in _all_names_for(instrument):
+        cleaned = re.sub(
+            r"(?<![A-Za-z0-9])" + re.escape(token) + r"(?![A-Za-z0-9])",
+            " ",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+    return not re.search(r"[A-Za-z0-9]{2,}", cleaned)
 
 
 def format_quote_answer(instrument: str, quote: Quote) -> str:

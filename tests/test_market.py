@@ -586,9 +586,9 @@ class _CapturingEngine(AIEngine):
         return "1.0984"
 
 
-async def _ask(engine: _CapturingEngine, *, forex_group: bool) -> str:
+async def _ask(engine: _CapturingEngine, *, forex_group: bool, text: str = "EURUSD?") -> str:
     await engine.answer_question(
-        text="EURUSD?",
+        text=text,
         forex_group=forex_group,
         answer_style="giveaway",
         primary_provider="groq",
@@ -601,16 +601,22 @@ async def _ask(engine: _CapturingEngine, *, forex_group: bool) -> str:
 
 @pytest.mark.asyncio
 async def test_engine_fetches_for_forex_groups_only() -> None:
+    """The prompt carries the feed exactly when the group is a Forex group.
+
+    The question is worded so it cannot be answered locally: "EURUSD?" is a bare
+    instrument name and takes the instant quote path now (no prompt at all),
+    which would make this test assert nothing about the prompt it is about.
+    """
     fake = FakeExness(candles={"EURUSD": candle_payload(price=1.0984)})
     feed = _exness_feed(fake)
     engine = _CapturingEngine(feed)
 
     # A normal group must never pay for a market call.
-    prompt = await _ask(engine, forex_group=False)
+    prompt = await _ask(engine, forex_group=False, text="should I buy EURUSD today or wait")
     assert fake.calls == []
     assert "LIVE MARKET DATA" not in prompt
 
-    prompt = await _ask(engine, forex_group=True)
+    prompt = await _ask(engine, forex_group=True, text="should I buy EURUSD today or wait")
     assert fake.calls != []
     assert "LIVE MARKET DATA" in prompt
     await feed.close()
