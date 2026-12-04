@@ -483,6 +483,28 @@ class ExnessClient:
         for name in available:
             if name.upper().replace(" ", "") in wanted:
                 return name
+
+        # Accounts are not limited to a letter suffix. Indices in particular turn
+        # up as ``USTEC.cash``, ``USTEC24``, ``USTEC_cash``, or with a family
+        # prefix such as ``CASH.USTEC`` - spellings the suffix loop above cannot
+        # reach because it only ever appends. Without this, an account quoting
+        # any of them raised "does not offer USTEC", the snapshot came back
+        # empty, and the owner was told "No live data" for an index the platform
+        # plainly shows on its chart list.
+        #
+        # Deliberately anchored: the name must *start* or *end* with one of our
+        # known names, so ``CASH.USTEC`` matches and ``GER40.cash`` never becomes
+        # USTEC. The shortest matching name wins, which keeps ``US100.cash``
+        # from being read as some longer alias that merely contains it.
+        for name in sorted(candidates, key=len):
+            needle = name.upper().replace(" ", "")
+            if not needle:
+                continue
+            for offered in sorted(available):
+                flat = offered.upper().replace(" ", "").replace("_", "")
+                if flat == needle or flat.startswith(needle) or flat.endswith(needle):
+                    return offered
+
         raise ExnessError(f"Exness account does not offer {instrument}", code=4000)
 
     async def candles(

@@ -34,9 +34,11 @@ from .text_cleanup import (
     collapse_emoji_runs,
     is_photo_caption_stub,
     looks_like_question,
+    refers_to_an_image,
     strip_emoji,
     strip_leading_emoji,
 )
+from .vision import TranscriptCache, image_key, prepare_image
 
 logger = logging.getLogger(__name__)
 
@@ -226,6 +228,9 @@ class AIEngine:
         #: :meth:`attach_market_cache`; ``None`` means "no precomputed answers
         #: available", and every question then takes the ordinary fetch path.
         self.market_cache: object | None = None
+        #: What each recently-seen picture said. A reposted giveaway card reads
+        #: the same way every time, so the second sight of it is free.
+        self._transcripts = TranscriptCache()
 
     def attach_market_cache(self, db: object) -> None:
         """Give the feed the database its week extremes are precomputed into.
@@ -317,6 +322,15 @@ class AIEngine:
         )
 
         asked = (text or "").strip()
+        # Prepare the picture once, here, rather than at each of the several
+        # places it could be sent. A capture is shrunk to a legible size before
+        # anything encodes it, and every later call reuses those bytes - so the
+        # transcription and any model answer upload the same smaller image
+        # instead of the original phone-sized one.
+        if image:
+            prepared = prepare_image(image, mime=image_mime)
+            image = prepared.data
+            image_mime = prepared.mime
         #: True when `asked` is what the picture itself says, rather than a
         #: caption that the picture might contradict. That distinction decides
         #: which shortcuts are trustworthy - see below.
@@ -515,7 +529,7 @@ class AIEngine:
                         user_prompt=user_prompt,
                         temperature=temperature,
                         max_tokens=effective_max_tokens,
-                        image=image,
+                        image=self._image_for_answer(image, asked, asked_from_image),
                         image_mime=image_mime,
                         speed_mode=speed_mode,
                     )
@@ -957,6 +971,48 @@ class AIEngine:
             return True
         return looks_like_question(cleaned)
 
+    def _image_for_answer(
+        self, image: bytes | None, asked: str, asked_from_image: bool
+    ) -> bytes | None:
+        """The picture to attach to the *answer* call, if any.
+
+        Once the question has been read out of the photograph, the photograph
+        has already done its job: the answer is about the words, not the pixels.
+        Sending it again costs a second upload - the largest single item in the
+        request - and the vision model's per-image tokens, on a path whose whole
+        complaint was latency.
+
+        The exclusion is deliberately narrow, because dropping the image where it
+        is still evidence would trade speed for a worse answer:
+
+        * the text has to have come *from* the image, so the two cannot disagree;
+        * local arithmetic must be able to answer it - a transcribed "the highest
+          gold this week" needs no picture, but "what does this chart show" still
+          does;
+        * and the transcription must name an instrument the bot can actually
+          quote, so a chart picture whose text merely says "which high?" keeps
+          its pixels.
+
+        Anything not matched keeps the picture, exactly as before.
+        """
+        if not image or not asked_from_image or not asked:
+            return image
+        if not self._has_answerable_text(asked):
+            return image
+        # "What does this chart show gold doing" names an instrument and is
+        # answerable, but its evidence is the chart itself - it is a question
+        # *about* a picture, so it keeps one.
+        if refers_to_an_image(asked):
+            return image
+        try:
+            from .market import instruments_in
+
+            if not instruments_in(asked):
+                return image
+        except Exception:  # noqa: BLE001 - never lose an answer over a check
+            return image
+        return None
+
     #: Words that mean the transcription is probably not a question we can
     #: answer locally, even though it is readable text.
     _NON_QUESTION_TRANSCRIPTIONS = ("NONE", "NO TEXT", "NO LEGIBLE TEXT")
@@ -973,7 +1029,22 @@ class AIEngine:
         Never raises. A failed transcription simply means the caller falls
         through to the ordinary vision answer, which is what happened before
         this existed - so the failure mode is the old behaviour, not an error.
+
+        This is the only unavoidable cost on a photo question with no usable
+        caption: the question is inside the picture, so the picture has to be
+        read. Everything that can be taken out of that trip is taken out here -
+        the image is shrunk to a legible size before encoding, encoded once
+        rather than once per provider, and a picture whose reading is already
+        known is not read again.
         """
+        key = image_key(image)
+        remembered = self._transcripts.get(key)
+        if remembered is not None:
+            # The same card, posted again. Reading it would produce the same
+            # string at the cost of a round trip.
+            return remembered
+
+        prepared = prepare_image(image, mime=image_mime)
         for provider, model, api_key in attempts:
             vision_model = vision_model_for(provider, model)
             if vision_model is None:
@@ -987,8 +1058,8 @@ class AIEngine:
                     user_prompt="Transcribe the text in this image.",
                     temperature=0.0,
                     max_tokens=400,
-                    image=image,
-                    image_mime=image_mime,
+                    image=prepared.data,
+                    image_mime=prepared.mime,
                 )
             except Exception as exc:  # noqa: BLE001 - best effort by design
                 logger.warning("Image transcription failed on %s: %s", provider, exc)
@@ -1003,7 +1074,9 @@ class AIEngine:
             # works on prose but a question split across lines needs its spaces
             # preserved, not collapsed into one endless run-on.
             lines = [" ".join(line.split()) for line in cleaned.splitlines()]
-            return " ".join(line for line in lines if line)
+            text = " ".join(line for line in lines if line)
+            self._transcripts.put(key, text)
+            return text
         return ""
 
     async def _call_provider(
