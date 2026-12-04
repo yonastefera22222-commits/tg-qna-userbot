@@ -74,7 +74,13 @@ WEEK_CACHE_FRESH_SECONDS = 3600.0
 
 #: Instruments fetched at once during a warm-up pass. Small enough to stay well
 #: inside the broker's rate limit, large enough that a full book takes seconds.
-WEEK_WARM_CONCURRENCY = 6
+#:
+#: Kept low deliberately. This runs alongside a Telethon connection on the same
+#: event loop, and on a free host that means the same single CPU. Six concurrent
+#: HTTPS reads is not a load problem by itself, but the warm-up is background
+#: work whose value is a faster *later* answer - it has no business being the
+#: busiest thing in the process while somebody is logging in or syncing groups.
+WEEK_WARM_CONCURRENCY = 4
 #: Never let a slow feed delay an answer more than this.
 FEED_TIMEOUT_SECONDS = 6.0
 #: How many daily bars to keep warm. Two months covers the longest period
@@ -1146,7 +1152,17 @@ class MarketFeed:
                     logger.info("Week warm-up failed for %s: %s", instrument, exc)
                     return instrument, []
 
-        for instrument, bars in await asyncio.gather(*(fetch(i) for i in wanted)):
+        # ``return_exceptions`` so one instrument's failure is reported as that
+        # instrument, not raised out of the pass - ``fetch`` already catches, but
+        # the gather itself must not be able to turn a bad answer into a dead
+        # background task.
+        for instrument, bars in await asyncio.gather(
+            *(fetch(i) for i in wanted), return_exceptions=True
+        ):
+            if isinstance(bars, BaseException):
+                logger.info("Week warm-up failed for %s: %s", instrument, bars)
+                result.failed.append(instrument)
+                continue
             if not bars:
                 result.failed.append(instrument)
                 continue
