@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import copy
+import io
 import logging
 import re
 import time
@@ -22,6 +24,7 @@ from .market import (
     parse_period_query,
 )
 from .math_solver import try_solve_math
+from .ocr_space import OCR_SPACE_URL, ocr_space_read
 from .providers import (
     DEFAULT_SPEED_MODE,
     PROVIDERS,
@@ -39,6 +42,13 @@ from .text_cleanup import (
     strip_leading_emoji,
 )
 from .vision import TranscriptCache, image_key, prepare_image
+
+#: A 1x1 white PNG. Used to test an OCR key when Pillow is unavailable: the
+#: request has to carry a real image, and any image proves the key.
+_MINIMAL_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+)
+
 
 logger = logging.getLogger(__name__)
 
@@ -345,7 +355,10 @@ class AIEngine:
             # the actual question is printed on the picture, so read it rather
             # than answering the wrapper.
             transcribed = await self._transcribe_image(
-                attempts=attempts, image=image, image_mime=image_mime
+                attempts=attempts,
+                image=image,
+                image_mime=image_mime,
+                ocr_api_key=provider_keys.get("ocrspace"),
             )
             if transcribed:
                 asked = transcribed
@@ -358,7 +371,10 @@ class AIEngine:
             # from length alone, read the picture too and use it when it yields
             # something the caption did not.
             transcribed = await self._transcribe_image(
-                attempts=attempts, image=image, image_mime=image_mime
+                attempts=attempts,
+                image=image,
+                image_mime=image_mime,
+                ocr_api_key=provider_keys.get("ocrspace"),
             )
             if transcribed and self._has_answerable_text(transcribed):
                 asked = transcribed
@@ -666,6 +682,12 @@ class AIEngine:
         treated as our problem -- we look up the live replacement, retry, and
         report what happened instead of "key test failed".
         """
+        if provider == "ocrspace":
+            # It cannot answer, so the ordinary "capital of France" probe would
+            # always fail. Send it a tiny generated image instead: that is the
+            # one request it does, and it is what fails on a bad key.
+            return await self._probe_ocr(api_key)
+
         ok, latency_ms, detail = await self._probe(provider, model, api_key)
         if ok:
             return ok, latency_ms, detail
@@ -689,6 +711,62 @@ class AIEngine:
                         f"{detail2}\n__MODEL_FALLBACK__:{model}->{replacement}",
                     )
         return ok, latency_ms, detail
+
+    async def _probe_ocr(self, api_key: str) -> tuple[bool, int, str]:
+        """Test an OCR.space key with the request it will actually serve."""
+        t0 = time.perf_counter()
+        from .vision import prepare_image
+
+        try:
+            from PIL import Image
+
+            buffer = io.BytesIO()
+            Image.new("RGB", (320, 80), "white").save(buffer, format="PNG")
+            sample = buffer.getvalue()
+        except Exception:  # noqa: BLE001 - a missing Pillow must not block a key
+            sample = _MINIMAL_PNG
+        prepared = prepare_image(sample, mime="image/png")
+
+        client = self._client or httpx.AsyncClient()
+        own = self._client is None
+        try:
+            response = await client.post(
+                OCR_SPACE_URL,
+                data={
+                    "base64Image": (
+                        "data:image/png;base64,"
+                        + base64.b64encode(prepared.data).decode("ascii")
+                    ),
+                    "OCREngine": "2",
+                    "isOverlayRequired": "false",
+                },
+                headers={"apikey": api_key},
+                timeout=15.0,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return False, int((time.perf_counter() - t0) * 1000), str(exc)
+        finally:
+            if own:
+                await client.aclose()
+
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        if response.status_code == 403:
+            return (
+                False,
+                elapsed_ms,
+                "HTTP 403: OCR.space refused the request - the key is wrong, or "
+                "the free daily limit (500/day per IP) is used up.",
+            )
+        if response.status_code != 200:
+            return False, elapsed_ms, f"HTTP {response.status_code}: {response.text[:200]}"
+        try:
+            body = response.json()
+        except Exception:  # noqa: BLE001
+            return False, elapsed_ms, f"Unexpected response: {response.text[:200]}"
+        if body.get("IsErroredOnProcessing"):
+            errors = body.get("ErrorMessage") or body.get("ErrorDetails") or "unknown error"
+            return False, elapsed_ms, f"Invalid API key or unreadable image: {errors}"
+        return True, elapsed_ms, "Key accepted - OCR.space read the test image."
 
     async def _probe(self, provider: str, model: str, api_key: str) -> tuple[bool, int, str]:
         t0 = time.perf_counter()
@@ -1064,6 +1142,7 @@ class AIEngine:
         attempts: list[tuple[str, str, str]],
         image: bytes,
         image_mime: str = "image/jpeg",
+        ocr_api_key: str | None = None,
     ) -> str:
         """Read the printed question out of a photo, or "" when there isn't one.
 
@@ -1086,6 +1165,25 @@ class AIEngine:
             return remembered
 
         prepared = prepare_image(image, mime=image_mime)
+
+        # A dedicated OCR service first: reading words off a screenshot is what
+        # it does, in one request with no generation to wait for. If it returns
+        # text we are done - the model round trips are the expensive part of a
+        # photo question, not the encoding.
+        if ocr_api_key:
+            # Only a reading that actually holds a question short-circuits the
+            # models. A partial read - a logo, a headline, half a line - would
+            # otherwise replace a transcription that could have found the
+            # question, trading accuracy for speed without saying so.
+            ocr_text = self._clean_transcription(
+                await ocr_space_read(
+                    prepared.data, api_key=ocr_api_key, mime=prepared.mime, timeout=6.0
+                )
+            )
+            if ocr_text and self._has_answerable_text(ocr_text):
+                self._transcripts.put(key, ocr_text)
+                return ocr_text
+
         for provider, model, api_key in self._vision_attempts_for_transcription(attempts):
             vision_model = vision_model_for(provider, model)
             if vision_model is None:
@@ -1105,20 +1203,31 @@ class AIEngine:
             except Exception as exc:  # noqa: BLE001 - best effort by design
                 logger.warning("Image transcription failed on %s: %s", provider, exc)
                 continue
-            cleaned = (raw or "").strip()
-            flattened = " ".join(cleaned.split())
-            if not flattened:
+            text = self._clean_transcription(raw)
+            if not text:
                 return ""
-            if flattened.rstrip(".").upper() in self._NON_QUESTION_TRANSCRIPTIONS:
-                return ""
-            # Keep the line structure the model reported: the period parser
-            # works on prose but a question split across lines needs its spaces
-            # preserved, not collapsed into one endless run-on.
-            lines = [" ".join(line.split()) for line in cleaned.splitlines()]
-            text = " ".join(line for line in lines if line)
             self._transcripts.put(key, text)
             return text
         return ""
+
+    @classmethod
+    def _clean_transcription(cls, raw: str) -> str:
+        """Normalise a reading into the one shape the parser consumes.
+
+        Both readers feed this - a model's transcription and OCR.space's raw
+        text - so they must agree on what a usable reading looks like.
+        """
+        cleaned = (raw or "").strip()
+        flattened = " ".join(cleaned.split())
+        if not flattened:
+            return ""
+        if flattened.rstrip(".").upper() in cls._NON_QUESTION_TRANSCRIPTIONS:
+            return ""
+        # Keep the line structure the reader reported: the period parser works
+        # on prose but a question split across lines needs its spaces
+        # preserved, not collapsed into one endless run-on.
+        lines = [" ".join(line.split()) for line in cleaned.splitlines()]
+        return " ".join(line for line in lines if line)
 
     async def _call_provider(
         self,
@@ -1137,7 +1246,22 @@ class AIEngine:
         spec = get_provider_spec(provider)
         effort = reasoning_effort_for(provider, model, speed_mode)
 
-        if provider in ("groq", "openrouter"):
+        if provider == "ocrspace":
+            # Reached only through the transcription path, where the caller
+            # maps the text in. It has no way to understand a question, so it
+            # returns the raw read and never an answer.
+            if image is None:
+                raise ValueError("OCR.space needs an image; it cannot answer text")
+            return await ocr_space_read(image, api_key=api_key)
+
+        if "chat" not in spec.capabilities:
+            # A provider that cannot chat must fail loudly here rather than be
+            # sent a question it will never answer.
+            raise ValueError(f"Provider {provider} cannot answer questions")
+
+        if provider in ("groq", "openrouter", "mistral"):
+            # Mistral's chat completions are OpenAI-shaped, images included, so
+            # it rides this branch rather than growing a third request builder.
             headers = {
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",

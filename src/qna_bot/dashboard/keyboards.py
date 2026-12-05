@@ -5,7 +5,7 @@ from __future__ import annotations
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from ..ai.providers import PROVIDERS
+from ..ai.providers import PROVIDERS, chat_providers
 from ..storage.database import GroupConfig
 
 GROUPS_PER_PAGE = 7
@@ -136,9 +136,19 @@ def provider_picker_kb(
     configured_keys: dict[str, str],
     include_none: bool = False,
     back_cb: str | None = None,
+    answer_providers_only: bool = False,
 ) -> InlineKeyboardMarkup:
+    """Provider buttons for a picker.
+
+    ``answer_providers_only`` is for the primary/fallback pickers: OCR.space
+    reads pictures but cannot answer a question, so appointing it as the model
+    that replies would break every message. The key manager lists everything,
+    because that is where its key gets added.
+    """
     b = InlineKeyboardBuilder()
-    for slug, spec in PROVIDERS.items():
+    specs = chat_providers() if answer_providers_only else list(PROVIDERS.values())
+    for spec in specs:
+        slug = spec.slug
         status = " ✅" if slug in configured_keys else ""
         b.button(text=f"{spec.emoji} {spec.name}{status}", callback_data=f"{prefix}:{slug}")
     if include_none:

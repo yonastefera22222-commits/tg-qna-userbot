@@ -24,6 +24,8 @@ SECRET_SETTING_KEYS = frozenset(
         "api_key_groq",
         "api_key_gemini",
         "api_key_openrouter",
+        "api_key_mistral",
+        "api_key_ocrspace",
         # Exness Trader API credentials. The private key signs every request,
         # so it is as sensitive as any AI key and is encrypted the same way.
         "exness_api_key",
@@ -372,8 +374,13 @@ class Database:
         return result
 
     async def get_all_provider_keys(self) -> dict[str, str]:
+        # Derived from PROVIDERS rather than a hard-coded tuple: a hard-coded
+        # list is how a provider ends up savable in the dashboard but invisible
+        # to the engine that has to use it.
+        from ..ai.providers import PROVIDERS
+
         keys: dict[str, str] = {}
-        for provider in ("groq", "gemini", "openrouter"):
+        for provider in PROVIDERS:
             val = await self.get_provider_key(provider)
             if val:
                 keys[provider] = val

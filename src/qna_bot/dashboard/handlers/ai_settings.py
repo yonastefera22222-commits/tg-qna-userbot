@@ -84,7 +84,9 @@ async def cb_pick_primary(callback: CallbackQuery, ctx: AppContext) -> None:
         callback,
         "🔄 <b>Select Primary AI Provider</b>\n\n"
         "Choose a provider (if no key is saved yet, I'll ask for it):",
-        reply_markup=provider_picker_kb("ai_pri", configured_keys=keys, back_cb="ai:menu"),
+        reply_markup=provider_picker_kb(
+            "ai_pri", configured_keys=keys, back_cb="ai:menu", answer_providers_only=True
+        ),
     )
 
 
@@ -132,7 +134,11 @@ async def cb_pick_fallback(callback: CallbackQuery, ctx: AppContext) -> None:
         "If your primary provider hits a rate limit (HTTP 429) or times out, "
         "the userbot automatically retries with your fallback provider:",
         reply_markup=provider_picker_kb(
-            "ai_fb", configured_keys=keys, include_none=True, back_cb="ai:menu"
+            "ai_fb",
+            configured_keys=keys,
+            include_none=True,
+            back_cb="ai:menu",
+            answer_providers_only=True,
         ),
     )
 
@@ -263,12 +269,24 @@ def api_key_problem(spec, key: str) -> str | None:
             "The key contains spaces, so it was probably pasted with a label or "
             "across lines. Send just the key."
         )
-    if len(key) < 16:
-        return f"That is too short to be a {spec.name} key ({len(key)} characters)."
-    if spec.key_prefix and not key.startswith(spec.key_prefix):
+    min_length = getattr(spec, "key_min_length", 16)
+    if len(key) < min_length:
+        hint = ""
+        if spec.slug == "gemini" and len(key) < 39:
+            hint = (
+                " AI Studio's list shortens the key it shows - use the copy "
+                "button, not the visible text."
+            )
         return (
-            f"{spec.name} keys start with <code>{spec.key_prefix}</code>; this one "
-            "starts differently. Copy it again from your provider's dashboard."
+            f"That is too short to be a {spec.name} key ({len(key)} characters, "
+            f"expected at least {min_length}).{hint}"
+        )
+    prefixes = getattr(spec, "key_prefixes", ())
+    if prefixes and not any(key.startswith(prefix) for prefix in prefixes):
+        forms = " or ".join(f"<code>{prefix}</code>" for prefix in prefixes)
+        return (
+            f"{spec.name} keys start with {forms}; this one starts differently. "
+            "Copy it again from your provider's dashboard."
         )
     return None
 
