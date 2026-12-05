@@ -19,7 +19,7 @@ from aiogram.types import (
 
 from ...ai import week_window
 from ...ai.language import is_amharic
-from ...ai.providers import PROVIDERS
+from ...ai.providers import PROVIDERS, chat_provider_keys
 from ...storage.database import GroupConfig
 from ...userbot.filters import should_evaluate_message
 from ..context import AppContext, safe_edit_text
@@ -493,7 +493,8 @@ async def cmd_diag(message: Message, ctx: AppContext) -> None:
             "joined groups on first open, then tap a group to enable it."
         )
 
-    ai_ok = bool(await ctx.db.get_all_provider_keys())
+    # Only a provider that can answer counts: a reader key is not an answerer.
+    ai_ok = bool(chat_provider_keys(await ctx.db.get_all_provider_keys()))
     primary = str(await ctx.db.get_setting("primary_provider", "—"))
     primary_model = str(await ctx.db.get_setting("primary_model", "—"))
     lines.append(

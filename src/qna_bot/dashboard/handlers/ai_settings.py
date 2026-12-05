@@ -358,6 +358,9 @@ async def _show_model_picker(
         active_model=current,
         extra_models=extra_models,
         back_cb="ai:menu",
+        # OCR.space has no model catalogue to fetch. Offering the button would
+        # guarantee an alert saying "No models found".
+        include_live_fetch="chat" in spec.capabilities,
     )
     await state.update_data(
         ai_model_choices=model_ids,
@@ -490,8 +493,18 @@ async def cb_ai_benchmark(callback: CallbackQuery, ctx: AppContext) -> None:
     for slug, api_key in keys.items():
         spec = PROVIDERS[slug]
         model = primary_m if slug == primary_p else spec.default_model
+        # A reader is benchmarked on reading, not on a trivia answer it cannot
+        # give - so it is measured with an image and labelled with its latency,
+        # never as "Answer:".
+        is_reader = "chat" not in spec.capabilities
         ok, ms, detail = await ctx.ai.test_connection(slug, model, api_key)
-        if ok:
+        if ok and is_reader:
+            lines.append(
+                f"✅ {spec.emoji} <b>{spec.name}</b> · "
+                f"⏱ <b>{ms}ms</b> per image read "
+                "<i>(reader only - cannot answer questions)</i>"
+            )
+        elif ok:
             lines.append(
                 f"✅ {spec.emoji} <b>{spec.name}</b> (<code>{html.escape(model)}</code>)\n"
                 f"    ⏱ <b>{ms}ms</b> · Answer: <code>{html.escape(detail)}</code>"

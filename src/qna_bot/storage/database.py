@@ -374,16 +374,26 @@ class Database:
         return result
 
     async def get_all_provider_keys(self) -> dict[str, str]:
-        # Derived from PROVIDERS rather than a hard-coded tuple: a hard-coded
-        # list is how a provider ends up savable in the dashboard but invisible
-        # to the engine that has to use it.
+        """Every saved provider key, in one query.
+
+        Derived from PROVIDERS rather than a hard-coded tuple: a hard-coded
+        list is how a provider ends up savable in the dashboard but invisible
+        to the engine that has to use it.
+
+        One query, not one per provider. This runs on every answered message,
+        so adding a provider must not add a database round trip to the hot path
+        - the previous per-provider loop is exactly that mistake waiting to be
+        made again.
+        """
         from ..ai.providers import PROVIDERS
 
+        setting_keys = tuple(f"api_key_{slug}" for slug in PROVIDERS)
+        found = await self.get_settings(setting_keys)
         keys: dict[str, str] = {}
-        for provider in PROVIDERS:
-            val = await self.get_provider_key(provider)
+        for slug in PROVIDERS:
+            val = found.get(f"api_key_{slug}")
             if val:
-                keys[provider] = val
+                keys[slug] = str(val)
         return keys
 
     # ------------------------------------------------------------------

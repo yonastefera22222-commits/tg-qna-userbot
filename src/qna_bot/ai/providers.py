@@ -106,7 +106,6 @@ PROVIDERS: dict[str, ProviderSpec] = {
         key_prefixes=("AIza", "AQ."),
         # 39 for an AIza Standard key, 53 for an AQ. Auth key.
         key_min_length=39,
-        capabilities=frozenset({"chat", "vision"}),
         presets=(
             ModelPreset(
                 "gemini-3.5-flash-lite",
@@ -361,6 +360,16 @@ DEFAULT_SPEED_MODE = "fast"
 def retired_model_replacement(provider: str, model: str) -> str | None:
     """Return the live replacement for a retired model ID, if we know it."""
     return RETIRED_MODELS.get(provider, {}).get(model)
+
+
+def chat_provider_keys(keys: dict[str, str]) -> dict[str, str]:
+    """The subset of saved keys that belongs to a provider that can answer.
+
+    The health screen and the setup gate ask "is AI configured?" - a saved
+    OCR.space key answers a different question, so counting it would report a
+    bot that cannot reply as ready.
+    """
+    return {slug: key for slug, key in keys.items() if slug in PROVIDERS and "chat" in PROVIDERS[slug].capabilities}
 
 
 def chat_providers() -> list[ProviderSpec]:

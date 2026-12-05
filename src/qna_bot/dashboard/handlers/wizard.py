@@ -1736,6 +1736,7 @@ async def msg_wiz_ai_key(message: Message, ctx: AppContext, state: FSMContext) -
         prefix="wiz_m",
         active_model=chosen_model,
         back_cb="wiz:ai_step",
+        include_live_fetch="chat" in spec.capabilities,
     )
     await state.update_data(wiz_model_choices=model_ids, wiz_provider=provider)
     await testing_msg.edit_text(
@@ -1762,6 +1763,7 @@ async def _prompt_wizard_model(
         active_model=current_model,
         extra_models=extra_models,
         back_cb="wiz:ai_step",
+        include_live_fetch="chat" in spec.capabilities,
     )
     await state.update_data(wiz_model_choices=model_ids, wiz_provider=provider)
     await safe_edit_text(
