@@ -177,10 +177,10 @@ def test_the_image_is_encoded_once_not_once_per_provider_attempt() -> None:
 
     image = _jpeg((1080, 2400))
     content = _user_content("Read this.", image, "image/jpeg")
-    encoded = content[1]["image_url"]["url"].split(",", 1)[1]
+    encoded = content[0]["image_url"]["url"].split(",", 1)[1]
     assert base64.b64decode(encoded) == image
-    # Encoded form is reused, not re-derived, by the same-content call.
-    assert content[1]["image_url"]["url"].endswith(encoded)
+    # The image part is the first part: the picture is the subject.
+    assert content[0]["type"] == "image_url"
 
 
 def test_a_vision_request_sends_the_prepared_image() -> None:

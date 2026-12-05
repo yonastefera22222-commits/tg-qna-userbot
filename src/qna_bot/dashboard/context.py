@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from aiogram.types import CallbackQuery, Message
 
 from ..ai.engine import AIEngine
-from ..ai.providers import PROVIDERS
+from ..ai.providers import PROVIDERS, chat_provider_keys
 from ..browser_login import BrowserLoginManager
 from ..config import EnvConfig
 from ..storage.database import Database
@@ -43,7 +43,9 @@ class AppContext:
         keys = await self.db.get_all_provider_keys()
         has_session = bool(await self.db.get_setting("tg_session"))
         marked = bool(await self.db.get_setting("setup_completed", False))
-        return marked and has_session and bool(keys)
+        # A saved reader key (OCR.space) is not an answering provider: counting
+        # it would declare setup finished on a bot that cannot reply.
+        return marked and has_session and bool(chat_provider_keys(keys))
 
     async def render_dashboard_text(self) -> str:
         global_on = bool(await self.db.get_setting("global_enabled", True))

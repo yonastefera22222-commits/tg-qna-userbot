@@ -220,9 +220,10 @@ async def _show_ai_step(target: Message | CallbackQuery, ctx: AppContext, state:
         "(you can add a fallback provider and switch anytime later):\n\n"
         "⚡ <b>Groq</b> — Fastest free inference (~200-400ms, best for speed giveaways)\n"
         "🧠 <b>Google Gemini</b> — Very accurate free tier (Flash-Lite / Flash)\n"
-        "🌐 <b>OpenRouter</b> — Wide catalog of free models + auto-free router"
+        "🌐 <b>OpenRouter</b> — Wide catalog of free models + auto-free router\n"
+        "🌪️ <b>Mistral AI</b> — Free tier with Pixtral for reading screenshots"
     )
-    kb = provider_picker_kb("wiz_ai", configured_keys=keys)
+    kb = provider_picker_kb("wiz_ai", configured_keys=keys, answer_providers_only=True)
     if isinstance(target, CallbackQuery):
         await safe_edit_text(target, text, reply_markup=kb)
     else:
@@ -1735,6 +1736,7 @@ async def msg_wiz_ai_key(message: Message, ctx: AppContext, state: FSMContext) -
         prefix="wiz_m",
         active_model=chosen_model,
         back_cb="wiz:ai_step",
+        include_live_fetch="chat" in spec.capabilities,
     )
     await state.update_data(wiz_model_choices=model_ids, wiz_provider=provider)
     await testing_msg.edit_text(
@@ -1761,6 +1763,7 @@ async def _prompt_wizard_model(
         active_model=current_model,
         extra_models=extra_models,
         back_cb="wiz:ai_step",
+        include_live_fetch="chat" in spec.capabilities,
     )
     await state.update_data(wiz_model_choices=model_ids, wiz_provider=provider)
     await safe_edit_text(

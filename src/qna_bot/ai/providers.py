@@ -25,10 +25,33 @@ class ProviderSpec:
     base_url: str
     default_model: str
     presets: tuple[ModelPreset, ...]
-    #: How every key from this provider begins. Checked locally before an HTTP
-    #: call so a truncated or mistyped paste is reported as such, instead of
-    #: coming back as a bare 401 that looks identical to an invalid key.
-    key_prefix: str = ""
+    #: The forms a key from this provider can begin with. Checked locally before
+    #: an HTTP call so a truncated or mistyped paste is reported as such, instead
+    #: of coming back as a bare 401 that looks identical to an invalid key.
+    #:
+    #: A *tuple*, not one string, because providers change their key format and
+    #: an owner cannot be expected to know that. Google moved newly issued AI
+    #: Studio keys from ``AIza...`` (Standard) to ``AQ.Ab...`` (Auth) in May 2026,
+    #: and a single-prefix check then refused every valid key the owner could
+    #: create - telling them to "copy it again from your provider's dashboard",
+    #: which could never produce an ``AIza`` key again. An empty tuple means the
+    #: provider issues plain tokens with no recognisable form.
+    key_prefixes: tuple[str, ...] = ()
+
+    #: What this provider can do. A dedicated OCR service reads text and cannot
+    #: answer a trivia question, so it must not be offered as the model that
+    #: answers one.
+    capabilities: frozenset[str] = frozenset({"chat"})
+
+    #: Shortest real key this provider issues. Only as long as it has to be:
+    #: it exists to catch a truncated paste, which is what AI Studio's shortened
+    #: list view invites.
+    key_min_length: int = 16
+
+    @property
+    def key_prefix(self) -> str:
+        """The first accepted form, or "" - kept for the single-form callers."""
+        return self.key_prefixes[0] if self.key_prefixes else ""
 
 
 PROVIDERS: dict[str, ProviderSpec] = {
@@ -43,7 +66,7 @@ PROVIDERS: dict[str, ProviderSpec] = {
         # Enterprise-only), and shut down Llama 4 Scout and Qwen3 32B on
         # 2026-07-17. The free plan today is gpt-oss + Qwen3.8.
         default_model="openai/gpt-oss-120b",
-        key_prefix="gsk_",
+        key_prefixes=("gsk_",),
         presets=(
             ModelPreset(
                 "openai/gpt-oss-120b",
@@ -77,9 +100,12 @@ PROVIDERS: dict[str, ProviderSpec] = {
         # Free-tier Flash / Flash-Lite IDs as of late 2026. 2.0 Flash was shut
         # down on 2026-06-01 and 2.5 access is restricted to older projects.
         default_model="gemini-3.5-flash-lite",
-        # Google AI Studio keys all begin with this; the exact value is used only
-        # as a paste check, never as authentication.
-        key_prefix="AIza",
+        # Two forms, both valid: the legacy Standard key and the Auth key every
+        # new AI Studio key comes out as. Used only as a paste check, never as
+        # authentication.
+        key_prefixes=("AIza", "AQ."),
+        # 39 for an AIza Standard key, 53 for an AQ. Auth key.
+        key_min_length=39,
         presets=(
             ModelPreset(
                 "gemini-3.5-flash-lite",
@@ -114,7 +140,7 @@ PROVIDERS: dict[str, ProviderSpec] = {
         signup_url="https://openrouter.ai/keys",
         base_url="https://openrouter.ai/api/v1",
         default_model="openrouter/free",
-        key_prefix="sk-or-",
+        key_prefixes=("sk-or-",),
         presets=(
             ModelPreset(
                 "openrouter/free",
@@ -140,6 +166,70 @@ PROVIDERS: dict[str, ProviderSpec] = {
                 "openai/gpt-oss-20b:free",
                 "GPT-OSS 20B (Free)",
                 "Compact general Q&A model",
+            ),
+        ),
+    ),
+    "mistral": ProviderSpec(
+        slug="mistral",
+        name="Mistral AI",
+        emoji="🌪️",
+        signup_url="https://console.mistral.ai/api-keys",
+        base_url="https://api.mistral.ai/v1",
+        # Small is the free tier's sensible default: ~1 request/second and
+        # 2k tokens/minute is not enough room for the large models' preambles.
+        default_model="mistral-small-latest",
+        # Mistral keys are opaque 32-character tokens with no recognisable
+        # form. Inventing a prefix here is exactly the mistake that made the
+        # bot refuse a valid Gemini key, so this stays empty on purpose and the
+        # HTTP probe is what decides.
+        key_prefixes=(),
+        capabilities=frozenset({"chat", "vision"}),
+        presets=(
+            ModelPreset(
+                "mistral-small-latest",
+                "Mistral Small (Latest)",
+                "Fast free-tier workhorse + reads images",
+                supports_vision=True,
+            ),
+            ModelPreset(
+                "pixtral-12b-latest",
+                "Pixtral 12B",
+                "Purpose-built image reader + general Q&A",
+                supports_vision=True,
+            ),
+            ModelPreset(
+                "pixtral-large-latest",
+                "Pixtral Large",
+                "Highest-accuracy image reading",
+                supports_vision=True,
+            ),
+            ModelPreset(
+                "mistral-medium-latest",
+                "Mistral Medium (Latest)",
+                "Stronger reasoning, slower on the free tier",
+                supports_vision=True,
+            ),
+        ),
+    ),
+    "ocrspace": ProviderSpec(
+        slug="ocrspace",
+        name="OCR.space",
+        emoji="🔎",
+        signup_url="https://ocr.space/ocrapi",
+        base_url="https://api.ocr.space",
+        # No model choice: one endpoint, one engine. The value is documentation,
+        # so the dashboard shows something real.
+        default_model="engine2",
+        key_prefixes=(),
+        # Reads pictures of text and nothing else. It has no way to answer a
+        # question, so it must never be offered as the provider that does.
+        capabilities=frozenset({"ocr"}),
+        presets=(
+            ModelPreset(
+                "engine2",
+                "Engine 2",
+                "Fast, accurate screenshot reading (free: 25k/month)",
+                supports_vision=True,
             ),
         ),
     ),
@@ -174,6 +264,7 @@ RETIRED_MODELS: dict[str, dict[str, str]] = {
 VISION_MODEL: dict[str, str] = {
     "groq": "qwen/qwen3.8-27b",
     "gemini": "gemini-3.5-flash-lite",
+    "mistral": "pixtral-12b-latest",
 }
 
 
@@ -194,6 +285,11 @@ def supports_vision(provider: str, model: str) -> bool:
     if provider == "openrouter":
         # OpenRouter varies by route; let the request try and fall back on error.
         return True
+    if provider == "mistral":
+        # Every model we list reads images; a custom ID gets the benefit of the
+        # doubt rather than silently dropping the picture from the request.
+        lowered = model.lower()
+        return "pixtral" in lowered or "mistral" in lowered
     return False
 
 
@@ -264,6 +360,25 @@ DEFAULT_SPEED_MODE = "fast"
 def retired_model_replacement(provider: str, model: str) -> str | None:
     """Return the live replacement for a retired model ID, if we know it."""
     return RETIRED_MODELS.get(provider, {}).get(model)
+
+
+def chat_provider_keys(keys: dict[str, str]) -> dict[str, str]:
+    """The subset of saved keys that belongs to a provider that can answer.
+
+    The health screen and the setup gate ask "is AI configured?" - a saved
+    OCR.space key answers a different question, so counting it would report a
+    bot that cannot reply as ready.
+    """
+    return {slug: key for slug, key in keys.items() if slug in PROVIDERS and "chat" in PROVIDERS[slug].capabilities}
+
+
+def chat_providers() -> list[ProviderSpec]:
+    """The providers that can answer a question, in selection order.
+
+    OCR.space is a *reader*: it returns text and never an answer, so it is
+    excluded from every place that appoints a provider to reply.
+    """
+    return [spec for spec in PROVIDERS.values() if "chat" in spec.capabilities]
 
 
 def get_provider_spec(slug: str) -> ProviderSpec:
