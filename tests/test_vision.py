@@ -98,8 +98,10 @@ async def test_groq_switches_to_vision_model_and_sends_data_uri() -> None:
         assert body["model"] == "qwen/qwen3.8-27b", "must switch to the vision model"
         content = body["messages"][1]["content"]
         assert isinstance(content, list)
-        assert [p["type"] for p in content] == ["text", "image_url"]
-        assert content[1]["image_url"]["url"].startswith("data:image/png;base64,")
+        # Image first: the picture is the subject of the request, not an
+        # attachment to a paragraph (see tests/test_vision_latency.py).
+        assert [p["type"] for p in content] == ["image_url", "text"]
+        assert content[0]["image_url"]["url"].startswith("data:image/png;base64,")
         assert res.answer == "Kilimanjaro"
     finally:
         await engine.close()
@@ -127,9 +129,9 @@ async def test_gemini_sends_inline_data() -> None:
             image_mime="image/png",
         )
         parts = json.loads(route.calls[0].request.content)["contents"][0]["parts"]
-        assert parts[0]["text"] == "What mountain is this?"
-        assert parts[1]["inline_data"]["mime_type"] == "image/png"
-        assert parts[1]["inline_data"]["data"]
+        assert parts[0]["inline_data"]["mime_type"] == "image/png"
+        assert parts[0]["inline_data"]["data"]
+        assert parts[1]["text"] == "What mountain is this?"
         assert res.answer == "Kilimanjaro"
     finally:
         await engine.close()
