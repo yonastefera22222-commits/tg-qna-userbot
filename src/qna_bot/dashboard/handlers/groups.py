@@ -101,7 +101,15 @@ def _group_settings_text(group: GroupConfig) -> str:
         "• <b>🖼 Screenshot First Race</b> keeps one picture for this group and\n"
         "   posts it when a host asks (\"screenshot\", \"ss\", \"first ss\"); tap the\n"
         "   button to send or replace it. It honours the human delay in full.\n"
-        f"• <b>🏷 Trigger Keywords:</b> {kw}"
+        f"• <b>🏷 Trigger Keywords:</b> {kw}\n"
+        "• <b>📢 Only Paired-Channel Posts</b> answers only the mirrored posts of "
+        "the\n"
+        "   channel paired with this group - the ones that arrive with the "
+        "channel's\n"
+        "   icon on top - and ignores every other message. It overrides "
+        "<b>Who\n"
+        "   triggers</b>: the channel's post is answered even under Admins Only.\n"
+        "   A group with no paired channel never matches - leave it OFF there."
     )
 
 
@@ -320,6 +328,8 @@ async def cb_group_cfg_update(
 
     if field == "enabled":
         group.enabled = not group.enabled
+    elif field == "chpost":
+        group.channel_posts_only = not group.channel_posts_only
     elif field == "sender":
         group.sender_filter = _next_in_cycle(_SENDER_CYCLE, group.sender_filter)
     elif field == "style":

@@ -611,7 +611,12 @@ async def cmd_diag(message: Message, ctx: AppContext) -> None:
         lines += ["", "<b>Enabled groups</b>"]
         for g in enabled[:6]:
             notes = []
-            if g.sender_filter == "admins":
+            if g.channel_posts_only:
+                # The sender filter is not in the path for this group, so
+                # reporting an admin count would describe a gate that is open
+                # only for the channel.
+                notes.append("📢 only paired-channel posts")
+            elif g.sender_filter == "admins":
                 entry = ub._admin_cache.get(g.chat_id)  # noqa: SLF001 - diagnostics
                 if entry is None:
                     notes.append("admins not fetched yet")
@@ -729,6 +734,16 @@ async def cmd_testanswer(message: Message, ctx: AppContext) -> None:
         return
 
     group = groups[0]
+    if group.channel_posts_only:
+        # The sample is typed text; in the group it would be refused before the
+        # filter ever ran. Saying so keeps this test from proving something the
+        # live group does not do.
+        lines.append(
+            "⚠️ This group is set to <b>Only Paired-Channel Posts</b> — a typed "
+            "question like this one is skipped there, so step 1 proves the "
+            "filter only."
+        )
+        lines.append("")
     decision = should_evaluate_message(sample, group)
     lines.append(
         f"1️⃣ <b>Local filter</b> ({html.escape(group.title[:30])}): "
