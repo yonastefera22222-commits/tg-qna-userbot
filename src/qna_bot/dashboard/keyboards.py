@@ -305,6 +305,15 @@ def group_config_kb(group: GroupConfig, back_page: int, mode_flag: str) -> Inlin
         text=f"Who triggers: {sender_labels.get(group.sender_filter, group.sender_filter)}",
         callback_data=f"gcfg:{cid}:sender:{back_page}:{mode_flag}",
     )
+    # Placed with the trigger controls because it *is* one: it decides what the
+    # group answers at all, and when it is ON it overrides "Who triggers" - the
+    # channel's post must pass under Admins Only, and nothing else passes even
+    # under Everyone. Saying that on the button is cheaper than a support
+    # question about why Who triggers stopped working.
+    b.button(
+        text=f"📢 Only Paired-Channel Posts: {'ON' if group.channel_posts_only else 'OFF'}",
+        callback_data=f"gcfg:{cid}:chpost:{back_page}:{mode_flag}",
+    )
     b.button(
         text=f"Answer style: {style_labels.get(group.answer_style, group.answer_style)}",
         callback_data=f"gcfg:{cid}:style:{back_page}:{mode_flag}",
@@ -379,7 +388,7 @@ def group_config_kb(group: GroupConfig, back_page: int, mode_flag: str) -> Inlin
     # two conditional buttons, and a positional adjust() shifts every row after
     # a conditional one, which is how "add a button" becomes "regroup the whole
     # screen". One button per row for the wide toggles, then real pairs.
-    b.adjust(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
+    b.adjust(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
     return b.as_markup()
 
 

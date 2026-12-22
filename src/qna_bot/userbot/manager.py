@@ -730,6 +730,32 @@ class UserbotManager:
         """
         return sender_id is not None and int(sender_id) < 0
 
+    @staticmethod
+    def _is_paired_channel_post(event: events.NewMessage.Event, chat_id: int) -> bool:
+        """True when the message *is* the paired channel's own post in this group.
+
+        When a channel with a linked discussion group gets a post, Telegram
+        auto-posts it into the group with the channel as the **sender** - which
+        is what renders the little channel icon above the message. That sender
+        id is a channel id (negative, past ``-100…``), and it is never the
+        group's own id: an anonymous admin posting inside the group sends as the
+        group itself, and a member is a person (positive id).
+
+        So "a channel sender that is not this group" *is* "the paired channel
+        posted here". The alternative - resolving the group's linked channel
+        through ``getFullChat`` and comparing ids - would add a Telegram call
+        per group and a value whose exact format cannot be verified offline,
+        for a distinction Telegram already makes in the sender field.
+
+        A member *forwarding* a channel post is not this case: the forwarder is
+        the sender, so their own id is what arrives.
+        """
+        sender_id = getattr(event, "sender_id", None)
+        if sender_id is None:
+            return False
+        sender_id = int(sender_id)
+        return sender_id < 0 and sender_id != int(chat_id)
+
     async def _poster_id(self, event: events.NewMessage.Event) -> int | None:
         """The person behind the message, when a channel merely carried it.
 
@@ -1224,8 +1250,28 @@ class UserbotManager:
         if self._me_id is not None and event.sender_id == self._me_id:
             return
 
+        # "Only Paired-Channel Posts": when this group's switch is on, the one
+        # thing it answers is the paired channel's mirrored post - and nothing
+        # else, whatever "Who triggers" is set to. The switch is placed before
+        # the sender filter because it replaces it: the channel's post must get
+        # through even under Admins Only (a channel can never be in the admin
+        # list, which is exactly why that filter used to drop every one of
+        # them), while every other sender is refused even under Everyone.
+        if group.channel_posts_only:
+            if not self._is_paired_channel_post(event, int(chat_id)):
+                if buf is not None:
+                    buf.append(text[:200])
+                self._record(
+                    chat_id,
+                    event.sender_id,
+                    text,
+                    "skip:not_channel_post",
+                    "Only Paired-Channel Posts is ON for this group; this message "
+                    "did not come from the paired channel",
+                )
+                return
         # Sender filter check (admins / humans / all)
-        if group.sender_filter == "admins":
+        elif group.sender_filter == "admins":
             if not await self._is_admin(int(chat_id), event):
                 if buf is not None:
                     buf.append(text[:200])

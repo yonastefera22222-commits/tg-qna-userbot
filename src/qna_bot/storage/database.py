@@ -94,6 +94,13 @@ class GroupConfig:
     #: screenshot", "ss", "first ss"). Off by default for the same reason: it
     #: posts on its own. The picture itself lives in ``group_screenshots``.
     screenshot_enabled: bool = False
+    #: Answer *only* the posts the paired channel mirrors into this group: the
+    #: message that arrives with the channel's icon as its sender, because an
+    #: admin posted in the channel and Telegram auto-posted it here. Everything
+    #: else in the group is ignored, whatever "Who triggers" says - a channel
+    #: can never be in the group's admin list, so for the channel's own post
+    #: this option deliberately takes precedence over the sender filter.
+    channel_posts_only: bool = False
 
     def trigger_keyword_list(self) -> list[str]:
         if not self.trigger_keywords.strip():
@@ -197,7 +204,8 @@ class Database:
                 forex_enabled INTEGER NOT NULL DEFAULT 0,
                 forex_live_data INTEGER NOT NULL DEFAULT 1,
                 first_comment_enabled INTEGER NOT NULL DEFAULT 0,
-                screenshot_enabled INTEGER NOT NULL DEFAULT 0
+                screenshot_enabled INTEGER NOT NULL DEFAULT 0,
+                channel_posts_only INTEGER NOT NULL DEFAULT 0
             );
 
             -- One stored screenshot per group. A BLOB column on ``groups`` was
@@ -270,9 +278,10 @@ class Database:
         additions = {
             "vision_enabled": "INTEGER NOT NULL DEFAULT 1",
             "forex_enabled": "INTEGER NOT NULL DEFAULT 0",
-        "forex_live_data": "INTEGER NOT NULL DEFAULT 1",
-        "first_comment_enabled": "INTEGER NOT NULL DEFAULT 0",
-        "screenshot_enabled": "INTEGER NOT NULL DEFAULT 0",
+            "forex_live_data": "INTEGER NOT NULL DEFAULT 1",
+            "first_comment_enabled": "INTEGER NOT NULL DEFAULT 0",
+            "screenshot_enabled": "INTEGER NOT NULL DEFAULT 0",
+            "channel_posts_only": "INTEGER NOT NULL DEFAULT 0",
         }
         for column, ddl in additions.items():
             if column not in existing:
@@ -429,6 +438,11 @@ class Database:
                 if "screenshot_enabled" in row.keys()
                 else False
             ),
+            channel_posts_only=(
+                bool(row["channel_posts_only"])
+                if "channel_posts_only" in row.keys()
+                else False
+            ),
         )
 
     async def upsert_group_metadata(
@@ -459,13 +473,13 @@ class Database:
                 detection_mode, local_math_enabled, cooldown_seconds,
                 human_delay_ms, reply_to_message, trigger_keywords, context_messages,
                 vision_enabled, forex_enabled, forex_live_data,
-                first_comment_enabled, screenshot_enabled
+                first_comment_enabled, screenshot_enabled, channel_posts_only
             ) VALUES (
                 :chat_id, :title, :username, :enabled, :sender_filter, :answer_style,
                 :detection_mode, :local_math_enabled, :cooldown_seconds,
                 :human_delay_ms, :reply_to_message, :trigger_keywords, :context_messages,
                 :vision_enabled, :forex_enabled, :forex_live_data,
-                :first_comment_enabled, :screenshot_enabled
+                :first_comment_enabled, :screenshot_enabled, :channel_posts_only
             )
             ON CONFLICT(chat_id) DO UPDATE SET
                 title = excluded.title,
@@ -484,7 +498,8 @@ class Database:
                 forex_enabled = excluded.forex_enabled,
                 forex_live_data = excluded.forex_live_data,
                 first_comment_enabled = excluded.first_comment_enabled,
-                screenshot_enabled = excluded.screenshot_enabled
+                screenshot_enabled = excluded.screenshot_enabled,
+                channel_posts_only = excluded.channel_posts_only
             """,
             {
                 **data,
@@ -496,6 +511,7 @@ class Database:
                 "forex_live_data": int(group.forex_live_data),
                 "first_comment_enabled": int(group.first_comment_enabled),
                 "screenshot_enabled": int(group.screenshot_enabled),
+                "channel_posts_only": int(group.channel_posts_only),
             },
         )
         await self.conn.commit()
@@ -931,6 +947,7 @@ class Database:
                 forex_live_data=bool(g_dict.get("forex_live_data", True)),
                 first_comment_enabled=bool(g_dict.get("first_comment_enabled", False)),
                 screenshot_enabled=bool(g_dict.get("screenshot_enabled", False)),
+                channel_posts_only=bool(g_dict.get("channel_posts_only", False)),
             )
             await self.save_group(group)
             restored_groups += 1
