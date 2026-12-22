@@ -59,6 +59,19 @@ IDENTITY_SETTING_KEYS = SECRET_SETTING_KEYS | frozenset({"owner_id", "tg_api_id"
 EXPORT_PROFILES = ("backup", "share")
 
 
+def _split_trigger_words(raw: str) -> list[str]:
+    """Owner-written trigger words: comma-separated, trimmed, lowercased.
+
+    One input box, one rule - the question keywords and both race trigger lists
+    parse the same way, so a word typed once behaves the same everywhere it is
+    read. Empty entries are dropped: a trailing comma must not become a word
+    that matches every message (``""`` is a substring of everything).
+    """
+    if not raw or not raw.strip():
+        return []
+    return [word.strip().lower() for word in raw.split(",") if word.strip()]
+
+
 @dataclass
 class GroupConfig:
     chat_id: int
@@ -102,11 +115,26 @@ class GroupConfig:
     #: can never be in the group's admin list, so for the channel's own post
     #: this option deliberately takes precedence over the sender filter.
     channel_posts_only: bool = False
+    #: Owner-written words that fire the "first comment" race, comma-separated.
+    #: Checked *before* the built-in phrases and matched as a bare substring
+    #: anywhere in the message, so a word the owner set always wins. Empty (the
+    #: default) leaves the built-in recogniser alone.
+    first_comment_triggers: str = ""
+    #: The same, for the screenshot race. One guard applies whatever the words
+    #: say: a message that asks for private data (balance, password, KYC) is
+    #: never answered with the stored picture.
+    screenshot_triggers: str = ""
 
     def trigger_keyword_list(self) -> list[str]:
-        if not self.trigger_keywords.strip():
-            return []
-        return [kw.strip().lower() for kw in self.trigger_keywords.split(",") if kw.strip()]
+        return _split_trigger_words(self.trigger_keywords)
+
+    def first_comment_trigger_list(self) -> list[str]:
+        """The owner's first-comment words, ready to match against."""
+        return _split_trigger_words(self.first_comment_triggers)
+
+    def screenshot_trigger_list(self) -> list[str]:
+        """The owner's screenshot words, ready to match against."""
+        return _split_trigger_words(self.screenshot_triggers)
 
 
 @dataclass
@@ -206,7 +234,9 @@ class Database:
                 forex_live_data INTEGER NOT NULL DEFAULT 1,
                 first_comment_enabled INTEGER NOT NULL DEFAULT 0,
                 screenshot_enabled INTEGER NOT NULL DEFAULT 0,
-                channel_posts_only INTEGER NOT NULL DEFAULT 0
+                channel_posts_only INTEGER NOT NULL DEFAULT 0,
+                first_comment_triggers TEXT NOT NULL DEFAULT '',
+                screenshot_triggers TEXT NOT NULL DEFAULT ''
             );
 
             -- One stored screenshot per group. A BLOB column on ``groups`` was
@@ -283,6 +313,8 @@ class Database:
             "first_comment_enabled": "INTEGER NOT NULL DEFAULT 0",
             "screenshot_enabled": "INTEGER NOT NULL DEFAULT 0",
             "channel_posts_only": "INTEGER NOT NULL DEFAULT 0",
+            "first_comment_triggers": "TEXT NOT NULL DEFAULT ''",
+            "screenshot_triggers": "TEXT NOT NULL DEFAULT ''",
         }
         for column, ddl in additions.items():
             if column not in existing:
@@ -444,6 +476,16 @@ class Database:
                 if "channel_posts_only" in row.keys()
                 else False
             ),
+            first_comment_triggers=(
+                str(row["first_comment_triggers"])
+                if "first_comment_triggers" in row.keys()
+                else ""
+            ),
+            screenshot_triggers=(
+                str(row["screenshot_triggers"])
+                if "screenshot_triggers" in row.keys()
+                else ""
+            ),
         )
 
     async def upsert_group_metadata(
@@ -474,13 +516,15 @@ class Database:
                 detection_mode, local_math_enabled, cooldown_seconds,
                 human_delay_ms, reply_to_message, trigger_keywords, context_messages,
                 vision_enabled, forex_enabled, forex_live_data,
-                first_comment_enabled, screenshot_enabled, channel_posts_only
+                first_comment_enabled, screenshot_enabled, channel_posts_only,
+                first_comment_triggers, screenshot_triggers
             ) VALUES (
                 :chat_id, :title, :username, :enabled, :sender_filter, :answer_style,
                 :detection_mode, :local_math_enabled, :cooldown_seconds,
                 :human_delay_ms, :reply_to_message, :trigger_keywords, :context_messages,
                 :vision_enabled, :forex_enabled, :forex_live_data,
-                :first_comment_enabled, :screenshot_enabled, :channel_posts_only
+                :first_comment_enabled, :screenshot_enabled, :channel_posts_only,
+                :first_comment_triggers, :screenshot_triggers
             )
             ON CONFLICT(chat_id) DO UPDATE SET
                 title = excluded.title,
@@ -500,7 +544,9 @@ class Database:
                 forex_live_data = excluded.forex_live_data,
                 first_comment_enabled = excluded.first_comment_enabled,
                 screenshot_enabled = excluded.screenshot_enabled,
-                channel_posts_only = excluded.channel_posts_only
+                channel_posts_only = excluded.channel_posts_only,
+                first_comment_triggers = excluded.first_comment_triggers,
+                screenshot_triggers = excluded.screenshot_triggers
             """,
             {
                 **data,
@@ -949,6 +995,8 @@ class Database:
                 first_comment_enabled=bool(g_dict.get("first_comment_enabled", False)),
                 screenshot_enabled=bool(g_dict.get("screenshot_enabled", False)),
                 channel_posts_only=bool(g_dict.get("channel_posts_only", False)),
+                first_comment_triggers=str(g_dict.get("first_comment_triggers", "")),
+                screenshot_triggers=str(g_dict.get("screenshot_triggers", "")),
             )
             await self.save_group(group)
             restored_groups += 1

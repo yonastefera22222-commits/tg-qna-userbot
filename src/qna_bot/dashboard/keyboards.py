@@ -278,6 +278,13 @@ def groups_list_kb(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def _race_words_label(raw: str) -> str:
+    """Short label for a race's trigger words: the words, or what it falls back to."""
+    if not raw:
+        return "built-in"
+    return raw[:16] + "\u2026" if len(raw) > 16 else raw
+
+
 def group_config_kb(group: GroupConfig, back_page: int, mode_flag: str) -> InlineKeyboardMarkup:
     sender_labels = {
         "admins": "👑 Admins Only",
@@ -338,6 +345,20 @@ def group_config_kb(group: GroupConfig, back_page: int, mode_flag: str) -> Inlin
         text=f"🖼 Screenshot First Race: {'ON' if group.screenshot_enabled else 'OFF'}",
         callback_data=f"gcfg:{cid}:screenshot:{back_page}:{mode_flag}",
     )
+    # The owner's own words for each race. Kept on separate buttons rather than
+    # one "custom triggers" screen: the two lists are edited independently, and
+    # a button that opens the wrong box costs a live giveaway round trip.
+    # Deliberately labelled "FC/SS trigger words" and not "First Comment
+    # words": the settings tests find the race *toggle* by substring, and a
+    # second button carrying the same words would be the one they find.
+    b.button(
+        text=f"🏁 FC trigger words: {_race_words_label(group.first_comment_triggers)}",
+        callback_data=f"gcfg:{cid}:fcwords:{back_page}:{mode_flag}",
+    )
+    b.button(
+        text=f"🖼 SS trigger words: {_race_words_label(group.screenshot_triggers)}",
+        callback_data=f"gcfg:{cid}:sswords:{back_page}:{mode_flag}",
+    )
     # A separate, unambiguous door to the picture itself. The toggle above opens
     # the screen too, but a button called "Screenshot First Race" reads as an
     # on/off switch, so the replace/remove actions need a label that says what it
@@ -388,7 +409,7 @@ def group_config_kb(group: GroupConfig, back_page: int, mode_flag: str) -> Inlin
     # two conditional buttons, and a positional adjust() shifts every row after
     # a conditional one, which is how "add a button" becomes "regroup the whole
     # screen". One button per row for the wide toggles, then real pairs.
-    b.adjust(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
+    b.adjust(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
     return b.as_markup()
 
 

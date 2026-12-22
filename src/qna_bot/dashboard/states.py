@@ -25,6 +25,12 @@ class WizardStates(StatesGroup):
 class GroupStates(StatesGroup):
     waiting_search_query = State()
     waiting_trigger_keywords = State()
+    #: Owner is typing the words that fire the "first comment" race for one
+    #: group. Separate states per race because the two lists are stored, shown
+    #: and cleared independently - one state plus a "which race" slot would
+    #: have to survive the answer arriving with no callback attached.
+    waiting_first_comment_triggers = State()
+    waiting_screenshot_triggers = State()
     #: Owner is sending the picture to store for one group. The chat id and the
     #: screen to return to live in the FSM data, because the photo arrives with
     #: no callback attached to carry them.
