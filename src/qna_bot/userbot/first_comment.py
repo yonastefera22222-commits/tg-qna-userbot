@@ -15,11 +15,19 @@ the rule in a sentence: "first comment wins". A trigger that misses one variant
 loses the giveaway, so the matcher tolerates decoration, punctuation,
 abbreviations and the common typos, while a length guard keeps it from firing
 on a long paragraph that merely mentions the words.
+
+On top of that sits the owner's own vocabulary: the per-group words set in the
+dashboard are checked *first* and matched strictly - a run of letters in
+order, anywhere in the message, word boundary or not - so ``go`` fires on
+``letsgo`` too. See :mod:`.custom_triggers`.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
+
+from .custom_triggers import custom_trigger_hit
 
 #: What the bot says when it wins the race: a full stop.
 #:
@@ -113,14 +121,26 @@ def _squash(text: str) -> str:
     return _PUNCT_RE.sub(" ", text).strip().lower()
 
 
-def is_first_comment(text: str, *, max_words: int = MAX_TRIGGER_WORDS) -> bool:
+def is_first_comment(
+    text: str, *, max_words: int = MAX_TRIGGER_WORDS, custom: Sequence[str] = ()
+) -> bool:
     """True when the message is a "first comment" signal.
 
     Accepts decoration, punctuation, abbreviations and common misspellings;
     rejects long sentences that merely contain the words.
+
+    ``custom`` is the group's own trigger words, and they take priority: any
+    word found anywhere in the message fires the race, before the length cap,
+    the past-tense prose guard or anything else below. Those guards exist to
+    keep the *built-in* phrases off ordinary chat - a word the owner typed on
+    purpose is not subject to them.
     """
     if not text:
         return False
+
+    # Owner's words first, and decisive: a bare substring match, no guards.
+    if custom_trigger_hit(text, custom):
+        return True
 
     # The raw text is checked for Amharic before squashing, since the Ethiopic
     # block is not punctuation but must not be eaten either.

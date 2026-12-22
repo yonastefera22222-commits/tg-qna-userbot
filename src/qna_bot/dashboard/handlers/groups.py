@@ -93,7 +93,8 @@ def _group_settings_text(group: GroupConfig) -> str:
         "• <b>🧮 Instant Local Math</b> answers math in &lt;1ms\n"
         "• <b>🏁 First Comment Race</b> replies \".\" (a full stop) on any\n"
         "   \"first comment\" signal (&lt;1ms, no AI, no delay); it posts on its\n"
-        "   own, so use it only when asked\n"
+        "   own, so use it only when asked. <b>FC trigger words</b> below add\n"
+        "   your own signals - matched anywhere in the message, checked first\n"
         "• <b>↩️ Reply to Question</b> replies directly to the host's message\n"
         "• <b>💱 Forex Mode</b> accepts pair shorthand (EURUSD?, GU bias) and\n"
         "   uses FX conventions; it never invents a live price\n"
@@ -102,7 +103,8 @@ def _group_settings_text(group: GroupConfig) -> str:
         "• <b>🖼 Screenshot First Race</b> keeps one picture for this group and\n"
         "   posts it when a host asks (\"screenshot\", \"ss\", \"first ss\"); tap the\n"
         "   button to send or replace it. It posts immediately - both races\n"
-        "   skip the human delay, because a delay loses a race.\n"
+        "   skip the human delay, because a delay loses a race. <b>SS trigger\n"
+        "   words</b> below add your own signals, matched anywhere and first.\n"
         f"• <b>🏷 Trigger Keywords:</b> {kw}\n"
         "• <b>📢 Only Paired-Channel Posts</b> answers only the mirrored posts of "
         "the\n"
@@ -322,6 +324,24 @@ async def cb_group_cfg_update(
             "(example: <code>Q:, Question, Giveaway, Trivia</code>).\n\n"
             "Send <code>clear</code> to return to automatic detection.",
         )
+        return
+
+    if field == "fcwords":
+        await callback.answer()
+        await state.update_data(
+            fcw_chat_id=chat_id, fcw_back_page=back_page, fcw_mode_flag=mode_flag
+        )
+        await state.set_state(GroupStates.waiting_first_comment_triggers)
+        await safe_edit_text(callback, _race_words_prompt(group, "first_comment"))
+        return
+
+    if field == "sswords":
+        await callback.answer()
+        await state.update_data(
+            ssw_chat_id=chat_id, ssw_back_page=back_page, ssw_mode_flag=mode_flag
+        )
+        await state.set_state(GroupStates.waiting_screenshot_triggers)
+        await safe_edit_text(callback, _race_words_prompt(group, "screenshot"))
         return
 
     if field == "admins":
@@ -719,10 +739,128 @@ async def msg_screenshot(message: Message, ctx: AppContext, state: FSMContext) -
     )
 
 
+def _race_words_prompt(group: GroupConfig, which: str) -> str:
+    """The screen that asks for one race's own trigger words.
+
+    Spelled out rather than hinted: the whole point of these words is that they
+    match differently from the built-ins (anywhere, inside other words), and an
+    owner who does not know that will type a phrase and wonder why half of it
+    never fires.
+    """
+    if which == "first_comment":
+        state_line = (
+            "The race itself is <b>ON</b> - your words fire as soon as they appear."
+            if group.first_comment_enabled
+            else "The race itself is <b>OFF</b>: turn it on for your words to fire."
+        )
+        return (
+            f"🏁 <b>First Comment trigger words - {html.escape(group.title)}</b>\n\n"
+            "Send the words that fire this race, comma-separated "
+            "(example: <code>go, gooo, comment</code>).\n\n"
+            "They are matched <b>anywhere</b> in the message as a plain run of "
+            "letters in order, with no word boundary - so <code>go</code> also "
+            "fires on <code>letsgo</code>, <code>going</code> and <code>ego</code> "
+            "- and they are checked <b>before</b> the built-in phrases, so a word "
+            "you set always wins.\n\n"
+            f"{state_line}\n\n"
+            "Send <code>clear</code> to go back to the built-in phrases only."
+        )
+    state_line = (
+        "The race itself is <b>ON</b> - your words fire as soon as they appear."
+        if group.screenshot_enabled
+        else "The race itself is <b>OFF</b>: turn it on for your words to fire."
+    )
+    return (
+        f"🖼 <b>Screenshot trigger words - {html.escape(group.title)}</b>\n\n"
+        "Send the words that fire this race, comma-separated "
+        "(example: <code>pic, dropit, ss</code>).\n\n"
+        "They are matched <b>anywhere</b> in the message as a plain run of "
+        "letters in order, with no word boundary - so <code>pic</code> also fires "
+        "on <code>picture</code> - and they are checked <b>before</b> the "
+        "built-in phrases, so a word you set always wins.\n\n"
+        "One exception: a message asking for private data (balance, password, "
+        "KYC...) is never answered with the stored picture, whatever the words "
+        "are.\n\n"
+        f"{state_line}\n\n"
+        "Send <code>clear</code> to go back to the built-in phrases only."
+    )
+
+
 def _delay_shown(group: GroupConfig) -> str:
     if int(group.human_delay_ms) <= 0:
         return "no time at all"
     return f"{int(group.human_delay_ms) / 1000:g}s"
+
+
+@router.message(NotACommand(), GroupStates.waiting_first_comment_triggers)
+async def msg_first_comment_triggers(
+    message: Message, ctx: AppContext, state: FSMContext
+) -> None:
+    """Save the owner's first-comment words for one group."""
+    await _save_race_triggers(message, ctx, state, "first_comment")
+
+
+@router.message(NotACommand(), GroupStates.waiting_screenshot_triggers)
+async def msg_screenshot_triggers(
+    message: Message, ctx: AppContext, state: FSMContext
+) -> None:
+    """Save the owner's screenshot words for one group."""
+    await _save_race_triggers(message, ctx, state, "screenshot")
+
+
+async def _save_race_triggers(
+    message: Message, ctx: AppContext, state: FSMContext, which: str
+) -> None:
+    """Store one race's trigger words and return to the group settings screen.
+
+    Shared by both states: the only differences are the field, the FSM slot
+    prefix and the confirmation line, and three copies of this would drift apart
+    the first time the settings screen changes.
+    """
+    prefix = "fcw" if which == "first_comment" else "ssw"
+    raw = (message.text or "").strip()
+    data = await state.get_data()
+    chat_id = int(data[f"{prefix}_chat_id"])
+    back_page = int(data.get(f"{prefix}_back_page", 0))
+    mode_flag = str(data.get(f"{prefix}_mode_flag", "d"))
+    await state.set_state(None)
+
+    group = await ctx.db.get_group(chat_id)
+    if not group:
+        await message.answer("❌ Group not found.")
+        return
+
+    # The same "clear" spelling the question keywords accept: the owner should
+    # not have to learn a second way to undo the same kind of setting.
+    words = "" if raw.lower() in ("clear", "none", "-") else raw
+    if which == "first_comment":
+        group.first_comment_triggers = words
+    else:
+        group.screenshot_triggers = words
+    await ctx.db.save_group(group)
+    await ctx.userbot.reload_cache()
+
+    # Show them back the way the matcher will read them: trimmed, lowercased,
+    # no empty entries - so what the owner sees is what fires.
+    saved_words = (
+        group.first_comment_trigger_list()
+        if which == "first_comment"
+        else group.screenshot_trigger_list()
+    )
+    saved = ", ".join(saved_words)
+    label = "First Comment" if which == "first_comment" else "Screenshot"
+    await message.answer(
+        (
+            f"✅ <b>{label} trigger words saved for {html.escape(group.title)}</b>\n"
+            f"<code>{html.escape(saved)}</code>\n\n"
+            "Matched anywhere in the message, checked before the built-in "
+            "phrases."
+            if saved
+            else f"✅ <b>{label} trigger words cleared for {html.escape(group.title)}</b>"
+            "\nThe built-in phrases are back in charge."
+        ),
+        reply_markup=group_config_kb(group, back_page, mode_flag),
+    )
 
 
 @router.message(NotACommand(), GroupStates.waiting_trigger_keywords)

@@ -21,11 +21,21 @@ a giveaway group it *is* the instruction. Any sentence that carries opinion or
 commentary ("nice shot", "great shot", "screenshot was mine") does not: those
 carry content words the filler list does not contain, so the length guard
 rejects them. The guard is about the words, not just the count.
+
+On top of that sits the owner's own vocabulary: the per-group words set in the
+dashboard are checked *first* and matched strictly - a run of letters in order,
+anywhere in the message, word boundary or not - so ``pic`` fires on
+``picture`` too. One guard outranks them: a message asking for private data
+(balance, password, KYC) is never answered with the stored picture, whatever
+the words are. See :mod:`.custom_triggers`.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
+
+from .custom_triggers import custom_trigger_hit
 
 #: A trigger is a few words at most. The first-comment matcher uses the same
 #: shape of guard: past this length the message is prose that mentions the
@@ -183,19 +193,33 @@ def _only_filler_around_trigger(text: str) -> bool:
     return True
 
 
-def is_screenshot_request(text: str) -> bool:
+def is_screenshot_request(text: str, *, custom: Sequence[str] = ()) -> bool:
     """True when the message asks for a screenshot and nothing else.
 
     Accepts every spelling of the request, in English, transliteration and
     Amharic, with or without decoration; rejects sentences that merely contain
     the words, and rejects any message that is really asking for a screenshot of
     something private.
+
+    ``custom`` is the group's own trigger words, and they take priority: any
+    word found anywhere in the message fires the race, before the length cap,
+    the opinion guard and the past-tense guard below. Those exist to keep the
+    *built-in* vocabulary off ordinary chat - a word the owner typed on purpose
+    is not subject to them. The private-data guard above is the one exception:
+    no word the owner sets should make the bot answer "send pic of your
+    balance" with a stored picture.
     """
     if not text:
         return False
     raw = text.strip()
+    # Ahead of the owner's words on purpose: it is a safety rail, not a
+    # recogniser. See the docstring.
     if _UNSAFE_RE.search(raw):
         return False
+
+    # Owner's words next, and decisive: a bare substring match, no guards.
+    if custom_trigger_hit(text, custom):
+        return True
 
     # Amharic is checked on the raw text: the Ethiopic block is not punctuation
     # and must not be squashed away before the match.

@@ -1362,8 +1362,14 @@ class UserbotManager:
         # "first comment" has no question word and would be dropped) and before
         # any AI call (a 400ms model round-trip loses the race outright), and it
         # deliberately ignores the per-group cooldown: this is a one-shot burst,
-        # and a cooldown would silently skip the message that wins it.
-        if group.first_comment_enabled and not has_image and is_first_comment(clean_text):
+        # and a cooldown would silently skip the message that wins it. The
+        # group's own trigger words ride along: matched first, anywhere in the
+        # message, ahead of every built-in guard (see custom_triggers).
+        if (
+            group.first_comment_enabled
+            and not has_image
+            and is_first_comment(clean_text, custom=group.first_comment_trigger_list())
+        ):
             await self._answer_first_comment(event, group, chat_id, text, dedup_key)
             return
 
@@ -1372,8 +1378,13 @@ class UserbotManager:
         # are asking for different things, and "first ss" must not be consumed
         # by the comment matcher (it is not - "ss" is not a comment word).
         # Runs before the pre-filter, which would drop "ss" for having no
-        # question word, and before any AI call.
-        if group.screenshot_enabled and not has_image and is_screenshot_request(clean_text):
+        # question word, and before any AI call. Same custom-word lane as the
+        # comment race: the owner's words first, strictly as substrings.
+        if (
+            group.screenshot_enabled
+            and not has_image
+            and is_screenshot_request(clean_text, custom=group.screenshot_trigger_list())
+        ):
             await self._answer_screenshot_request(event, group, chat_id, text, dedup_key)
             return
 
