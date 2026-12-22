@@ -18,11 +18,7 @@ import time
 
 import pytest
 
-from qna_bot.userbot.human_delay import (
-    FIRST_COMMENT_MAX_DELAY_MS,
-    effective_delay_ms,
-    wait_for_send,
-)
+from qna_bot.userbot.human_delay import effective_delay_ms, wait_for_send
 
 # ---------------------------------------------------------------------------
 # effective_delay_ms - the one place the per-path rule lives
@@ -36,24 +32,22 @@ def test_a_normal_answer_uses_the_setting_in_full() -> None:
     assert effective_delay_ms(5000) == 5000
 
 
-def test_the_first_comment_delay_is_capped_not_ignored() -> None:
-    """"First comment" is a race against every other bot in the group.
+def test_there_is_no_per_path_variant_of_the_delay() -> None:
+    """The 250 ms cap is gone with the race's delay: one rule, one number.
 
-    Honouring a 5 s delay there means never winning it, but silently ignoring
-    the setting is what the owner complained about. It is bounded instead, and
-    the bound is small enough to still be first.
+    Both races now bypass ``wait_for_send`` entirely (asserted against the
+    source further down), so there is no ``first_comment`` knob left to vary -
+    and passing the old one must fail rather than silently clamp again.
     """
-    assert FIRST_COMMENT_MAX_DELAY_MS <= 250
-    assert effective_delay_ms(5000, first_comment=True) == FIRST_COMMENT_MAX_DELAY_MS
-    # Below the cap it is used as configured - the setting is not a no-op.
-    assert effective_delay_ms(120, first_comment=True) == 120
-    assert effective_delay_ms(0, first_comment=True) == 0
+    assert effective_delay_ms(5000) == 5000
+    with pytest.raises(TypeError):
+        effective_delay_ms(5000, first_comment=True)  # type: ignore[call-arg]
 
 
 def test_a_negative_setting_is_treated_as_off() -> None:
     """The number is owner-editable; a bad one must not stop answers."""
     assert effective_delay_ms(-1) == 0
-    assert effective_delay_ms(-5000, first_comment=True) == 0
+    assert effective_delay_ms(-5000) == 0
 
 
 # ---------------------------------------------------------------------------
@@ -145,15 +139,11 @@ async def test_a_missing_arrival_time_does_not_block_the_answer() -> None:
 
 
 @pytest.mark.asyncio
-async def test_first_comment_uses_the_cap(monkeypatch) -> None:
-    slept: list[float] = []
+async def test_wait_for_send_has_no_race_knob() -> None:
+    """A race-specific parameter on the delay would be a way back in."""
+    import inspect
 
-    async def _sleep(seconds: float) -> None:
-        slept.append(seconds)
-
-    monkeypatch.setattr("qna_bot.userbot.human_delay.asyncio.sleep", _sleep)
-    waited = await wait_for_send(time.monotonic(), 5000, first_comment=True)
-    assert waited == pytest.approx(FIRST_COMMENT_MAX_DELAY_MS / 1000.0, abs=0.05)
+    assert "first_comment" not in inspect.signature(wait_for_send).parameters
 
 
 # ---------------------------------------------------------------------------
@@ -303,10 +293,12 @@ async def test_every_answer_provider_meets_the_same_clock(
 
 
 @pytest.mark.asyncio
-async def test_there_is_exactly_one_delay_site(tmp_path) -> None:
-    """A second, unconditional sleep somewhere would double the delay.
+async def test_the_races_never_reach_the_delay(tmp_path) -> None:
+    """One delay site for ordinary answers, none at all for the races.
 
-    Guards against the old shape coming back: a per-path ``asyncio.sleep``.
+    Guards both directions of the owner's instruction: a second unconditional
+    sleep would double the delay on ordinary answers, and any ``wait_for_send``
+    inside a race would hand back exactly the wait the races were told to drop.
     """
     import inspect
 
@@ -316,26 +308,32 @@ async def test_there_is_exactly_one_delay_site(tmp_path) -> None:
     assert source.count("wait_for_send(") == 1
     assert "asyncio.sleep(group.human_delay_ms" not in source
 
-    first_comment = inspect.getsource(UserbotManager._answer_first_comment)
-    assert first_comment.count("wait_for_send(") == 1
-    assert "asyncio.sleep(group.human_delay_ms" not in first_comment
+    for race in (
+        UserbotManager._answer_first_comment,
+        UserbotManager._answer_screenshot_request,
+        UserbotManager._send_screenshot,
+    ):
+        body = inspect.getsource(race)
+        assert "wait_for_send(" not in body, race.__name__
+        assert "asyncio.sleep" not in body, race.__name__
 
 
 @pytest.mark.asyncio
-async def test_first_comment_waits_but_only_briefly(tmp_path, record_sleeps) -> None:
-    """A first-comment race honours the delay, capped so it can still win."""
+async def test_first_comment_posts_immediately_despite_a_five_second_delay(
+    tmp_path, record_sleeps
+) -> None:
+    """The race must not wait a millisecond, whatever the delay is set to.
+
+    A 5 s human delay is the common setting for a giveaway group - and it is
+    precisely the setting that used to guarantee losing the race.
+    """
     db, ai, mgr = await _manager(tmp_path, delay_ms=5000, first_comment=True)
     try:
         event, sent = _event("First Comment 🔥")
         await mgr._on_new_message(event)
 
-        # The reply rotates through a pool, so any of the pool is correct here;
-        # what this test is about is the delay.
-        assert len(sent) == 1
-        assert record_sleeps, "the first comment must not ignore the delay"
-        assert record_sleeps[0] == pytest.approx(
-            FIRST_COMMENT_MAX_DELAY_MS / 1000.0, abs=0.1
-        )
+        assert sent == ["."]
+        assert record_sleeps == [], "the race must not wait for the human delay"
         await ai.close()
     finally:
         await db.close()

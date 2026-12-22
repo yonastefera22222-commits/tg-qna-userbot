@@ -19,66 +19,17 @@ on a long paragraph that merely mentions the words.
 
 from __future__ import annotations
 
-import itertools
-import random
 import re
 
-#: What the bot says when it wins the race. Deliberately short, no emoji, no
-#: punctuation: it has to look like a person in a group chat.
-FIRST_COMMENT_ANSWER = "I win"
-
-#: The rotating replies. One fixed line is the single most robotic thing this
-#: bot does: the same two words from the same account, in every group, every
-#: day, is a pattern nobody types. These are all things a person actually
-#: writes when they win a comment race - short enough to keep the latency edge,
-#: varied enough not to look scripted.
+#: What the bot says when it wins the race: a full stop.
 #:
-#: All are plain ASCII on purpose: an emoji or Amharic variant would look like
-#: one account with a repertoire, and the giveaway crowd notices. The Amharic
-#: alternatives are in ``_AMHARIC_FIRST_COMMENT_ANSWERS`` and used only when the
-#: trigger itself was Amharic, because replying "ጀምሩ" in English to a message
-#: written in Amharic would look like a bot that did not understand it.
-FIRST_COMMENT_ANSWERS: tuple[str, ...] = (
-    "I win",
-    "first",
-    "first!",
-    "me",
-    "mine",
-    "here",
-    "first here",
-    "got it",
-    "done",
-    "1st",
-    "I'm first",
-    "that's me",
-)
-
-#: Replies for an Amharic trigger. Short, idiomatic, and what a person types.
-_AMHARIC_FIRST_COMMENT_ANSWERS: tuple[str, ...] = (
-    "እኔ ነኝ",
-    "የመጀመሪያው",
-    "እኔ",
-)
-
-#: Position in the rotation. Cycling rather than picking at random: with twelve
-#: choices, random repeats "I win" twice in a row about one time in twelve, which
-#: is exactly the repeat the rotation exists to prevent. Cycling guarantees the
-#: spread. The *start* is randomised once per process, so a redeploy does not
-#: begin the sequence at "I win" again, and two bots in one group do not move in
-#: lockstep.
-_answer_cursor = itertools.count(random.randrange(len(FIRST_COMMENT_ANSWERS)))
-
-
-def next_first_comment_answer(*, amharic: bool = False) -> str:
-    """Pick the next reply, cycling so no line repeats until all are used."""
-    choices = _AMHARIC_FIRST_COMMENT_ANSWERS if amharic else FIRST_COMMENT_ANSWERS
-    index = next(_answer_cursor) % len(choices)
-    return choices[index]
-
-
-def looks_amharic(text: str) -> bool:
-    """True when the message is written in Ethiopic script."""
-    return any("\u1200" <= ch <= "\u137f" for ch in (text or ""))
+#: The owner's standing instruction - every first-comment reply is ``"."``,
+#: in every group, in both scripts - which also retires the rotation that
+#: existed only to keep a dozen varied lines from repeating. One character is
+#: the smallest possible payload in a contest measured in milliseconds, and a
+#: full stop is the one line no matcher, no language and no moderator can read
+#: as a scripted celebration.
+FIRST_COMMENT_ANSWER = "."
 
 #: A message longer than this is a sentence, not a race signal. Without a guard
 #: "the first comment on yesterday's post was rude" would trigger a reply. A real

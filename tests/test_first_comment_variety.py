@@ -1,13 +1,15 @@
-"""First-comment triggers and replies.
+"""First-comment triggers, and the reply the owner asked for.
 
-Two complaints from a real group, both about looking scripted:
+Recognition came from a real group: hosts post ``Go``, ``ጀምሩ``, ``ፃፉ``, ``ጻፉ``
+as the race signal, and the bot only understood "first comment" - so it lost
+races it was switched on for.
 
-* hosts post ``Go``, ``ጀምሩ``, ``ፃፉ``, ``ጻፉ`` as the race signal, and the bot only
-  understood "first comment" - so it lost races it was switched on for;
-* the reply was always the identical two words, in every group, every day, which
-  is the most obvious sign that a bot won.
+The reply is a later instruction from the same owner: **every** first-comment
+reply is a full stop. The rotation that varied the line, and the Amharic
+alternatives that went with it, were retired with it - one character, one
+line, no repertoire for anyone to notice.
 
-The guard rails matter as much as the new triggers: "go" is one of the most
+The guard rails matter as much as the triggers: "go" is one of the most
 common words in English, and a matcher that fires on "here we go" would answer
 ordinary conversation.
 """
@@ -17,12 +19,7 @@ from __future__ import annotations
 import pytest
 
 from qna_bot.userbot import first_comment
-from qna_bot.userbot.first_comment import (
-    FIRST_COMMENT_ANSWERS,
-    is_first_comment,
-    looks_amharic,
-    next_first_comment_answer,
-)
+from qna_bot.userbot.first_comment import FIRST_COMMENT_ANSWER, is_first_comment
 
 # ---------------------------------------------------------------------------
 # "go" and the Amharic imperatives
@@ -74,52 +71,25 @@ def test_go_does_not_bypass_the_length_guard() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Rotating replies
+# The reply: a full stop, and nothing left over from the rotation
 # ---------------------------------------------------------------------------
 
 
-def test_there_are_enough_replies_to_not_look_scripted() -> None:
-    assert len(FIRST_COMMENT_ANSWERS) >= 8
-    assert len(set(FIRST_COMMENT_ANSWERS)) == len(FIRST_COMMENT_ANSWERS)
+def test_the_reply_is_a_single_full_stop() -> None:
+    """The owner's instruction: "." every time, in every group, in both scripts."""
+    assert FIRST_COMMENT_ANSWER == "."
+    assert len(FIRST_COMMENT_ANSWER) == 1
+    assert FIRST_COMMENT_ANSWER.isascii()
 
 
-def test_every_reply_is_group_chat_sized() -> None:
-    """A giveaway winner types a word, not a sentence, and never an emoji."""
-    for reply in FIRST_COMMENT_ANSWERS:
-        assert 1 <= len(reply) <= 12, reply
-        assert reply.isascii(), f"{reply!r} would look like a bot's repertoire"
+def test_the_rotation_machinery_is_gone() -> None:
+    """With one line there is nothing to rotate.
 
-
-def test_replies_rotate_without_repeating_until_all_are_used() -> None:
-    seen = [next_first_comment_answer() for _ in range(len(FIRST_COMMENT_ANSWERS))]
-    assert len(set(seen)) == len(FIRST_COMMENT_ANSWERS), seen
-
-
-def test_the_rotation_keeps_going_round() -> None:
-    first_cycle = [next_first_comment_answer() for _ in range(len(FIRST_COMMENT_ANSWERS))]
-    second_cycle = [next_first_comment_answer() for _ in range(len(FIRST_COMMENT_ANSWERS))]
-    assert sorted(first_cycle) == sorted(second_cycle)
-
-
-def test_amharic_triggers_get_amharic_replies() -> None:
-    """Replying "I win" to a message written in Amharic looks like a bot."""
-    replies = {next_first_comment_answer(amharic=True) for _ in range(6)}
-    assert replies, "there must be Amharic replies"
-    for reply in replies:
-        assert not reply.isascii()
-    # And they are distinct, so the rotation is real.
-    assert len(replies) >= 2
-
-
-def test_looks_amharic() -> None:
-    assert looks_amharic("ጀምሩ") is True
-    assert looks_amharic("ፃፉ ፈጣን") is True
-    assert looks_amharic("go") is False
-    assert looks_amharic("") is False
-
-
-def test_the_rotation_starts_at_a_random_point(monkeypatch) -> None:
-    """A redeploy should not begin the sequence at "I win" again."""
-    monkeypatch.setattr(first_comment.random, "randrange", lambda n: 5)
-    monkeypatch.setattr(first_comment, "_answer_cursor", __import__("itertools").count(5))
-    assert next_first_comment_answer() == FIRST_COMMENT_ANSWERS[5]
+    Dead machinery is how "I win" comes back: a pool nobody reads is a pool a
+    future edit quietly repopulates. The module must expose the answer, not a
+    generator of answers.
+    """
+    assert not hasattr(first_comment, "FIRST_COMMENT_ANSWERS")
+    assert not hasattr(first_comment, "next_first_comment_answer")
+    assert not hasattr(first_comment, "looks_amharic")
+    assert callable(first_comment.is_first_comment)

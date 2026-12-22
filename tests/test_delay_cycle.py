@@ -154,5 +154,9 @@ def test_the_screen_explains_that_it_covers_every_reply() -> None:
     lowered = text.lower()
     for phrase in ("every", "instant math", "forex", "photo"):
         assert phrase in lowered
-    # And the first-comment exception is stated, not hidden.
-    assert "250" in text
+    # And the race exception is stated, not hidden - the old text promised a
+    # 250 ms cap, which is no longer what happens.
+    lowered = text.lower()
+    assert "ignore this delay" in lowered
+    assert "first comment" in lowered and "screenshot" in lowered
+    assert "250" not in text

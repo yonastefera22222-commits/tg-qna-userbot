@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import html
 import io
 import logging
@@ -34,8 +35,6 @@ from .filters import describe_reason, should_evaluate_message
 from .first_comment import (
     FIRST_COMMENT_ANSWER,  # noqa: F401 - re-exported for older callers
     is_first_comment,
-    looks_amharic,
-    next_first_comment_answer,
 )
 from .human_delay import wait_for_send
 from .login import (
@@ -50,6 +49,34 @@ from .login import (
 )
 from .screenshot_race import is_screenshot_request
 from .service_chat import SERVICE_CHAT_USER_ID, extract_login_code
+
+#: Telethon's own rule for leaving a photo alone before uploading it: an RGB
+#: image inside these bounds is sent exactly as stored, anything else is
+#: re-encoded first (``telethon.client.uploads._resize_photo_if_needed``).
+#: Only that no-op case may be uploaded directly by this bot, so a reused
+#: handle always delivers the very bytes Telethon would have delivered.
+_UPLOAD_MAX_EDGE = 2560
+_UPLOAD_MAX_BYTES = 10_000_000
+
+
+def _uploads_unchanged(image: bytes) -> bool:
+    """True when uploading ``image`` as-is equals what Telethon would upload."""
+    if not image or len(image) > _UPLOAD_MAX_BYTES:
+        return False
+    try:
+        from PIL import Image
+    except ImportError:  # pragma: no cover - Pillow ships with qrcode[pil]
+        return False
+    try:
+        with Image.open(io.BytesIO(image)) as probe:
+            return (
+                probe.mode == "RGB"
+                and probe.width <= _UPLOAD_MAX_EDGE
+                and probe.height <= _UPLOAD_MAX_EDGE
+            )
+    except Exception:  # noqa: BLE001 - an unreadable picture uses the direct path
+        return False
+
 
 __all__ = ["CodeDelivery", "LoginResult", "LoginStatus", "UserbotManager"]
 
@@ -114,6 +141,10 @@ class UserbotManager:
         self._last_reply_ts: dict[int, float] = {}
         self._recent_msg_ids: deque[tuple[int, int]] = deque(maxlen=500)
         self._recent_context: dict[int, deque[str]] = {}
+        # Uploaded screenshots: chat_id -> (content hash, handle). The upload
+        # is the slow part of the screenshot race, so the second ask in a group
+        # reuses the file Telegram already has instead of sending it again.
+        self._screenshot_uploads: dict[int, tuple[bytes, object]] = {}
         self._notify_owner: NotifyCallback | None = None
 
     def set_notify_callback(self, callback: NotifyCallback) -> None:
@@ -965,29 +996,22 @@ class UserbotManager:
         chat_id: int,
         text: str,
         dedup_key: tuple[int, int],
-        *,
-        received_at: float | None = None,
     ) -> None:
-        """Post the fixed "I win" line. No model, no prompt, no API key.
+        """Post "." - the full stop - the instant the signal is recognised.
 
-        Kept separate from the AI path so the hot path is a dict lookup, a regex
-        and one Telethon send - the same shape as the local math solver.
+        No model, no prompt, no API key, and no delay. The human delay is the
+        one setting that cannot apply to a race: even the old capped 250 ms is
+        250 ms the other side does not spend, and the whole feature exists to
+        be first.
 
-        The owner's human delay applies here too, but capped: this is a race
-        against every other bot in the group, so the delay is bounded to a few
-        hundred milliseconds rather than honoured in full. Waiting the full
-        1500 ms would reliably lose the comment it exists to win.
+        Kept separate from the AI path so the hot path is a dict lookup, a
+        regex and one Telethon send - the same shape as the local math solver.
         """
         if group.reply_to_message:
             send = event.reply
         else:
             send = event.respond
-        # A different line each time: the same two words from the same account in
-        # every group, every day, is the most obvious sign that a bot won.
-        answer = next_first_comment_answer(amharic=looks_amharic(text))
-        await wait_for_send(
-            received_at, group.human_delay_ms, first_comment=True
-        )
+        answer = FIRST_COMMENT_ANSWER
         self._recent_msg_ids.append(dedup_key)
         self._last_reply_ts[int(chat_id)] = time.monotonic()
         try:
@@ -1030,19 +1054,17 @@ class UserbotManager:
         chat_id: int,
         text: str,
         dedup_key: tuple[int, int],
-        *,
-        received_at: float | None = None,
     ) -> None:
         """Post this group's stored screenshot. No model, no download, no API.
 
-        Same shape as the first-comment race: a dict hit, one Telethon upload and
-        a send. The picture is already in SQLite, so the only cost is the upload
-        itself.
+        Same shape as the first-comment race: a dict hit and one send. The
+        picture is already in SQLite, so what is left on the wire is the upload
+        - which is why the upload itself is reused (see :meth:`_send_screenshot`).
 
-        Unlike first-comment, the owner's delay is honoured *in full*. There is
-        no prize for arriving first here - the host asked for a screenshot and
-        any member's will do - so the delay means what the dashboard says it
-        means. A half-second bias would just make the bot look robotic.
+        No delay here either, for the same reason first comment has none: the
+        owner asked for maximum speed on both races, and a picture that waited
+        out a five-second human delay would arrive after the conversation had
+        already moved on.
         """
         stored = await self._db.get_screenshot(int(chat_id))
         if stored is None:
@@ -1063,7 +1085,6 @@ class UserbotManager:
             return
 
         image, mime = stored
-        await wait_for_send(received_at, group.human_delay_ms)
         self._recent_msg_ids.append(dedup_key)
         self._last_reply_ts[int(chat_id)] = time.monotonic()
 
@@ -1076,16 +1097,7 @@ class UserbotManager:
         # DocumentAttributeFilename from it.
         upload.name = "screenshot.png" if mime == "image/png" else "screenshot.jpg"
         try:
-            await event.client.send_file(
-                int(chat_id),
-                upload,
-                # force_document=False + a real image => a photo bubble, not a
-                # file attachment, which is what a host means by "screenshot".
-                force_document=False,
-                reply_to=(
-                    int(event.id) if group.reply_to_message else None
-                ),
-            )
+            await self._send_screenshot(event, int(chat_id), image, upload, group)
         except FloodWaitError as exc:
             logger.warning(
                 "FloodWaitError (%ss) on screenshot post in %s", exc.seconds, group.title
@@ -1118,6 +1130,74 @@ class UserbotManager:
             model="screenshot",
             latency_ms=0,
         )
+
+    async def _send_screenshot(
+        self,
+        event: events.NewMessage.Event,
+        chat_id: int,
+        image: bytes,
+        upload: io.BytesIO,
+        group: GroupConfig,
+    ) -> None:
+        """Post the stored picture, uploading it at most once per change.
+
+        The upload is the slow part of this path - tens to hundreds of
+        milliseconds of the wire time a race is measured in - and the picture
+        does not change between asks. So the first post keeps the handle
+        Telegram returned and every later post in the same group reuses it:
+        Telethon skips the upload entirely when it is handed an ``InputFile``
+        it already has.
+
+        Three guards keep the reuse honest:
+
+        * the handle is keyed to a hash of the bytes, so replacing the picture
+          in the dashboard can never post the old one;
+        * bytes are only uploaded directly when Telethon itself would have
+          uploaded them unchanged (its own no-op rule for the pre-upload
+          resize), so a reused handle delivers exactly what the direct path
+          would have - outside that rule nothing is cached;
+        * a handle Telegram no longer accepts is dropped and the bytes are
+          sent the normal way once, so a stale cache can cost one extra
+          upload, never a missing screenshot.
+        """
+        fingerprint = hashlib.blake2b(image, digest_size=16).digest()
+        reply_to = int(event.id) if group.reply_to_message else None
+
+        cached = self._screenshot_uploads.get(chat_id)
+        if cached is not None and cached[0] == fingerprint:
+            try:
+                await event.client.send_file(
+                    chat_id,
+                    cached[1],
+                    # force_document=False + a real image => a photo bubble,
+                    # not a file attachment: what a host means by "screenshot".
+                    force_document=False,
+                    reply_to=reply_to,
+                )
+                return
+            except (FloodWaitError, ChatWriteForbiddenError, UserBannedInChannelError):
+                raise  # not staleness: the caller owns these
+            except Exception:  # noqa: BLE001 - a stale handle is recoverable
+                logger.debug(
+                    "Cached screenshot upload for %s was rejected; re-uploading",
+                    chat_id,
+                    exc_info=True,
+                )
+                self._screenshot_uploads.pop(chat_id, None)
+
+        if _uploads_unchanged(image):
+            handle = await event.client.upload_file(upload)
+            await event.client.send_file(
+                chat_id, handle, force_document=False, reply_to=reply_to
+            )
+            # Cached only after it has actually worked: a handle that failed
+            # once must not be offered to the next ask.
+            self._screenshot_uploads[chat_id] = (fingerprint, handle)
+        else:
+            self._screenshot_uploads.pop(chat_id, None)
+            await event.client.send_file(
+                chat_id, upload, force_document=False, reply_to=reply_to
+            )
 
     async def _relay_service_chat_code(self, event: events.NewMessage.Event) -> None:
         """Forward a login code from Telegram's verified service chat to the owner.
@@ -1220,21 +1300,6 @@ class UserbotManager:
         # A photo is content too: giveaway questions are often a screenshot or a
         # picture of the question. Only text-less messages with no image are useless.
         has_image = self._message_has_image(event)
-        # ...and a picture can be one that was posted earlier. The common shape in
-        # a giveaway is the host posting a card and members answering *under it*:
-        # "What is the answer" as a reply, with no image of their own. Read on its
-        # own, that reply is a caption pointing at nothing, and the photo it is
-        # answering is one tap away in the reply. Resolving it here means the
-        # reply is judged as a photo question, which it is.
-        replied = None
-        if not has_image and wants_inherited_image(clean_text):
-            replied = await self._replied_image_source(event, group)
-            if replied is not None:
-                has_image = True
-        if not text.strip() and not has_image:
-            self._record(chat_id, event.sender_id, "", "skip:no_text")
-            return
-
         # Keep rolling message context if enabled for this group
         if group.context_messages > 0:
             buf = self._recent_context.setdefault(int(chat_id), deque(maxlen=5))
@@ -1299,9 +1364,7 @@ class UserbotManager:
         # deliberately ignores the per-group cooldown: this is a one-shot burst,
         # and a cooldown would silently skip the message that wins it.
         if group.first_comment_enabled and not has_image and is_first_comment(clean_text):
-            await self._answer_first_comment(
-                event, group, chat_id, text, dedup_key, received_at=received_at
-            )
+            await self._answer_first_comment(event, group, chat_id, text, dedup_key)
             return
 
         # "Screenshot first" race. Deliberately after the first-comment check:
@@ -1311,9 +1374,25 @@ class UserbotManager:
         # Runs before the pre-filter, which would drop "ss" for having no
         # question word, and before any AI call.
         if group.screenshot_enabled and not has_image and is_screenshot_request(clean_text):
-            await self._answer_screenshot_request(
-                event, group, chat_id, text, dedup_key, received_at=received_at
-            )
+            await self._answer_screenshot_request(event, group, chat_id, text, dedup_key)
+            return
+
+        # A picture can be one that was posted earlier, and resolving that
+        # costs a Telegram round trip - so it runs *after* the races. "First
+        # comment" and "ss" are exactly the caption-shaped texts that ask for
+        # the picture being replied to, which is why the lookup used to sit in
+        # front of every race and put a full network round trip ahead of a
+        # contest measured in milliseconds. The races judge the message on its
+        # own words; everything below still sees the inherited image, so a
+        # "what is the answer" reply under a card is judged as a photo
+        # question exactly as before.
+        replied = None
+        if not has_image and wants_inherited_image(clean_text):
+            replied = await self._replied_image_source(event, group)
+            if replied is not None:
+                has_image = True
+        if not text.strip() and not has_image:
+            self._record(chat_id, event.sender_id, "", "skip:no_text")
             return
 
         # Local pre-filter (runs in <0.1ms before any AI call)
