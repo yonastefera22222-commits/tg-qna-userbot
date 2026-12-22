@@ -15,11 +15,7 @@ from qna_bot.ai.engine import AIEngine
 from qna_bot.storage.crypto import SecretCipher
 from qna_bot.storage.database import Database
 from qna_bot.userbot import first_comment
-from qna_bot.userbot.first_comment import (
-    FIRST_COMMENT_ANSWER,
-    FIRST_COMMENT_ANSWERS,
-    is_first_comment,
-)
+from qna_bot.userbot.first_comment import FIRST_COMMENT_ANSWER, is_first_comment
 from qna_bot.userbot.manager import UserbotManager
 
 CHAT_ID = -1001234567890
@@ -98,10 +94,13 @@ def test_rejects_prose_and_lookalikes(text: str) -> None:
     assert is_first_comment(text) is False
 
 
-def test_answer_is_two_clean_words() -> None:
-    # No emoji, no punctuation, no full stop: it has to read like a person.
-    assert FIRST_COMMENT_ANSWER == "I win"
+def test_every_reply_is_a_full_stop() -> None:
+    """The owner's instruction: the race reply is "." and nothing else."""
+    assert FIRST_COMMENT_ANSWER == "."
     assert FIRST_COMMENT_ANSWER.isascii()
+    # One character: it is also the smallest payload to put on the wire in a
+    # contest measured in milliseconds.
+    assert len(FIRST_COMMENT_ANSWER) == 1
 
 
 def test_trigger_is_cheap() -> None:
@@ -164,9 +163,7 @@ async def test_first_comment_is_answered_without_calling_ai(tmp_path) -> None:
         event, sent = _event("First Comment 🔥")
         await mgr._on_new_message(event)
 
-        # The reply now rotates through a pool of short human lines, so assert it
-        # is one of them rather than that it is the old constant.
-        assert len(sent) == 1 and sent[0] in FIRST_COMMENT_ANSWERS
+        assert sent == ["."]
         assert mgr.counters["answers_sent"] == 1
         assert any(
             d["outcome"] == "answered" and "first_comment" in str(d.get("detail"))
@@ -184,7 +181,25 @@ async def test_abbreviation_wins_the_race(tmp_path) -> None:
         ai.answer_question = AsyncMock(side_effect=AssertionError("no AI"))  # type: ignore[assignment]
         event, sent = _event("FC")
         await mgr._on_new_message(event)
-        assert len(sent) == 1 and sent[0] in FIRST_COMMENT_ANSWERS
+        assert sent == ["."]
+        await ai.close()
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_an_amharic_trigger_gets_the_same_full_stop(tmp_path) -> None:
+    """The Amharic reply list went away with the rotation.
+
+    "." is language-neutral: it reads the same under an Amharic signal as under
+    an English one, and there is no second repertoire left to notice.
+    """
+    db, ai, mgr = await _manager(tmp_path)
+    try:
+        ai.answer_question = AsyncMock(side_effect=AssertionError("no AI"))  # type: ignore[assignment]
+        event, sent = _event("ጀምሩ")
+        await mgr._on_new_message(event)
+        assert sent == ["."]
         await ai.close()
     finally:
         await db.close()
@@ -218,7 +233,7 @@ async def test_cooldown_does_not_block_the_race(tmp_path) -> None:
         ai.answer_question = AsyncMock(side_effect=AssertionError("no AI"))  # type: ignore[assignment]
         event, sent = _event("1st comment wins")
         await mgr._on_new_message(event)
-        assert len(sent) == 1 and sent[0] in FIRST_COMMENT_ANSWERS
+        assert sent == ["."]
         await ai.close()
     finally:
         await db.close()
@@ -266,7 +281,7 @@ async def test_image_message_is_not_treated_as_a_race_signal(tmp_path) -> None:
     """A photo captioned "first comment" is a picture entry, not a text race.
 
     The fast path is gated on ``not has_image``; letting an image through would
-    post "I win" for every photo a group shares.
+    post "." for every photo a group shares.
     """
     from telethon.tl.types import MessageMediaPhoto
 
@@ -279,7 +294,7 @@ async def test_image_message_is_not_treated_as_a_race_signal(tmp_path) -> None:
         assert mgr._message_has_image(event) is True
 
         await mgr._on_new_message(event)
-        assert "I win" not in sent, "an image message must not trigger the race reply"
+        assert sent == [], "an image message must not trigger the race reply"
         await ai.close()
     finally:
         await db.close()
@@ -325,5 +340,5 @@ def test_dashboard_button_exists() -> None:
 
 
 def test_module_exposes_the_contract() -> None:
-    assert first_comment.FIRST_COMMENT_ANSWER == "I win"
+    assert first_comment.FIRST_COMMENT_ANSWER == "."
     assert callable(first_comment.is_first_comment)

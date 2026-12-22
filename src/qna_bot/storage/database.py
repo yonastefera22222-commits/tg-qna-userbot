@@ -87,8 +87,9 @@ class GroupConfig:
     #: Forex groups only. When off, the bot still answers with FX conventions but
     #: refuses live questions instead of fetching a price.
     forex_live_data: bool = True
-    #: Answer "first comment" race signals with a fixed line, instantly and
-    #: without an AI call. Off by default: it posts on its own.
+    #: Answer "first comment" race signals with a full stop ("."),
+    #: instantly and without an AI call or any delay. Off by default: it posts
+    #: on its own.
     first_comment_enabled: bool = False
     #: Post this group's stored screenshot when a host asks for one ("send
     #: screenshot", "ss", "first ss"). Off by default for the same reason: it

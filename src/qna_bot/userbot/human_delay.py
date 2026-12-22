@@ -15,6 +15,13 @@ at T is posted no earlier than ``T + delay``, and as soon as possible after that
 A fast path waits out the remainder, a slow path waits for nothing at all. Every
 request type is held to the same clock, so the number in the dashboard means one
 thing.
+
+The two races stand outside that rule. "First comment" and the screenshot
+request are recognised and posted without calling :func:`wait_for_send` at
+all: a delay is a *floor* for ordinary replies, and a floor in a race is a
+decision to arrive second. The owner asked for both races to be as fast as the
+bot can make them, so neither one waits - not even the 250 ms cap that used to
+bound the comment race.
 """
 
 from __future__ import annotations
@@ -25,31 +32,22 @@ import time
 
 logger = logging.getLogger(__name__)
 
-#: "First comment" is a race - the prize goes to the fastest reply, and the
-#: whole feature is pointless if the bot arrives second. The owner's delay still
-#: applies, but capped here: enough jitter to stop the reply looking robotic, far
-#: too little to lose the race to another bot. Not a bypass - the delay is
-#: honoured, just bounded by what this specific feature can afford.
-FIRST_COMMENT_MAX_DELAY_MS = 250
-
-
-def effective_delay_ms(human_delay_ms: int, *, first_comment: bool = False) -> int:
-    """The delay this particular answer may actually use.
+def effective_delay_ms(human_delay_ms: int) -> int:
+    """The delay an ordinary answer may actually use.
 
     Negative values are treated as zero rather than raising: the setting comes
     from an owner-editable dashboard, and a bad number must not stop answers.
+
+    There is no per-path variant any more. The 250 ms cap that used to bound
+    this for the first-comment race went away with that race's delay: both
+    races post immediately and never call this at all.
     """
-    delay = max(0, int(human_delay_ms or 0))
-    if first_comment:
-        delay = min(delay, FIRST_COMMENT_MAX_DELAY_MS)
-    return delay
+    return max(0, int(human_delay_ms or 0))
 
 
 async def wait_for_send(
     received_at: float | None,
     human_delay_ms: int,
-    *,
-    first_comment: bool = False,
 ) -> float:
     """Hold a reply until ``received_at + delay``, then return the time waited.
 
@@ -62,7 +60,7 @@ async def wait_for_send(
     took longer than the delay. That is the normal case for an image question and
     the reason the old unconditional sleep made those replies so slow.
     """
-    delay_ms = effective_delay_ms(human_delay_ms, first_comment=first_comment)
+    delay_ms = effective_delay_ms(human_delay_ms)
     if delay_ms <= 0 or received_at is None:
         return 0.0
     remaining = (received_at + delay_ms / 1000.0) - time.monotonic()

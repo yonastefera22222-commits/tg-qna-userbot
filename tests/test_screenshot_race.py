@@ -6,7 +6,7 @@ one - in-process, with no AI call, exactly like the first-comment race.
 
 The tests are split the same way the feature is: the *matcher* (what counts as
 an ask), the *store* (one picture per group, surviving a restart), and the
-*handler* (it posts, it honours the delay, and it never posts unasked).
+*handler* (it posts, it never waits, and it never posts unasked).
 """
 
 from __future__ import annotations
@@ -21,7 +21,6 @@ import pytest
 from qna_bot.ai.engine import AIEngine
 from qna_bot.storage.crypto import SecretCipher
 from qna_bot.storage.database import Database
-from qna_bot.userbot.human_delay import effective_delay_ms
 from qna_bot.userbot.manager import UserbotManager
 from qna_bot.userbot.screenshot_race import is_screenshot_request
 
@@ -385,11 +384,13 @@ async def test_a_normal_message_is_not_answered_with_a_picture(tmp_path) -> None
 
 
 @pytest.mark.asyncio
-async def test_the_delay_is_honoured_in_full_not_capped(tmp_path, monkeypatch) -> None:
-    """Unlike a first-comment race there is no prize for being first.
+async def test_the_race_ignores_the_delay_entirely(tmp_path, monkeypatch) -> None:
+    """The owner asked for maximum speed on both races - this one too.
 
-    So the owner's delay means what the dashboard says, and 1500 ms is 1500 ms -
-    not the 250 ms cap the comment race uses.
+    It used to honour the delay in full (up to five seconds), on the theory
+    that only the comment race had a prize. A host who asks for the screenshot
+    wants it now, so the race posts immediately and the setting is left to the
+    ordinary answers.
     """
     slept: list[float] = []
 
@@ -398,16 +399,13 @@ async def test_the_delay_is_honoured_in_full_not_capped(tmp_path, monkeypatch) -
 
     monkeypatch.setattr("qna_bot.userbot.human_delay.asyncio.sleep", _sleep)
 
-    db, ai, mgr = await _manager(tmp_path, delay_ms=1500)
+    db, ai, mgr = await _manager(tmp_path, delay_ms=5000)
     try:
         event = _event("ss")
         await mgr._on_new_message(event)
 
-        assert slept, "the delay must apply to the screenshot path"
-        assert sum(slept) == pytest.approx(1.5, abs=0.2)
-        # And the general rule it obeys: only the first-comment path is capped.
-        assert effective_delay_ms(1500, first_comment=False) == 1500
-        assert effective_delay_ms(1500, first_comment=True) == 250
+        assert event.client.send_file.call_count == 1, "the picture must be posted"
+        assert slept == [], "the race must not wait for the human delay"
     finally:
         await ai.close()
         await db.close()
@@ -433,15 +431,23 @@ async def test_the_feature_uses_one_send_site_and_no_model(tmp_path) -> None:
     """Two structural guarantees, asserted the same way the delay tests do."""
     import inspect
 
-    source = inspect.getsource(UserbotManager._answer_screenshot_request)
-    assert source.count("send_file(") == 1
-    assert "answer_question" not in source
-    assert "wait_for_send(" in source
+    handler = inspect.getsource(UserbotManager._answer_screenshot_request)
+    assert "answer_question" not in handler
+    assert "wait_for_send(" not in handler
+    assert "_send_screenshot(" in handler
 
-    # Every posting path waits on the same clock.
-    handler = inspect.getsource(UserbotManager._on_new_message)
-    assert "wait_for_send(" in inspect.getsource(UserbotManager._answer_first_comment)
-    assert handler.count("_answer_screenshot_request(") == 1
+    # The send itself lives in one helper, which also owns the upload reuse.
+    send = inspect.getsource(UserbotManager._send_screenshot)
+    # Cached handle, fresh upload, and the uncached fallback - three sites in
+    # one helper, and nowhere else in the feature.
+    assert send.count("send_file(") == 3
+    assert "answer_question" not in send
+    assert "wait_for_send(" not in send
+
+    entry = inspect.getsource(UserbotManager._on_new_message)
+    assert entry.count("_answer_screenshot_request(") == 1
+    # Neither race waits anywhere: the one delay site left is the AI path.
+    assert entry.count("wait_for_send(") == 1
 
 
 @pytest.mark.asyncio
