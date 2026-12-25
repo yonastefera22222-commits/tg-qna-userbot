@@ -14,11 +14,13 @@ import respx
 from qna_bot.ai.engine import KEEPALIVE_EXPIRY_SECONDS, REASONING_HEADROOM_TOKENS, AIEngine
 from qna_bot.ai.providers import (
     DEFAULT_SPEED_MODE,
+    PROVIDERS,
     reasoning_effort_for,
 )
 from qna_bot.storage.database import Database, SecretCipher
 
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+OR_URL = PROVIDERS["openrouter"].base_url + "/chat/completions"
 GEMINI_URL = (
     "https://generativelanguage.googleapis.com/v1beta/"
     "models/gemini-3.5-flash-lite:generateContent"
@@ -81,6 +83,16 @@ def test_models_without_a_faster_setting_get_nothing() -> None:
     assert reasoning_effort_for("openrouter", "openrouter/free", "fast") is None
 
 
+def test_openrouter_reasoning_families_get_an_effort() -> None:
+    """OpenRouter's free reasoning routes think at default depth unless told
+    otherwise; the known families get the graded ladder, everything else
+    keeps the old no-parameter behaviour."""
+    assert reasoning_effort_for("openrouter", "deepseek/deepseek-r1:free", "fast") == "low"
+    assert reasoning_effort_for("openrouter", "deepseek/deepseek-r1:free", "balanced") == "medium"
+    assert reasoning_effort_for("openrouter", "qwen/qwq-32b:free", "fast") == "low"
+    assert reasoning_effort_for("openrouter", "openai/gpt-4o-mini", "fast") is None
+
+
 def test_unknown_gemini_flash_falls_back_to_low() -> None:
     assert reasoning_effort_for("gemini", "gemini-9-something-flash", "fast") == "low"
 
@@ -90,11 +102,11 @@ def test_unknown_gemini_flash_falls_back_to_low() -> None:
 # ---------------------------------------------------------------------------
 
 
-async def _ask(engine: AIEngine, **kwargs) -> None:
+async def _ask(engine: AIEngine, keys=None, **kwargs) -> None:
     await engine.answer_question(
         text="Capital of Kenya?",
         answer_style="giveaway",
-        provider_keys={"groq": "k", "gemini": "k"},
+        provider_keys=keys or {"groq": "k", "gemini": "k"},
         local_math_enabled=False,
         **kwargs,
     )
@@ -328,3 +340,65 @@ async def test_unknown_group_still_fetches_once(tmp_path) -> None:
         refresh.assert_awaited_once()
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_openrouter_reasoning_route_sends_reasoning_object_and_headroom() -> None:
+    """OpenRouter spells it reasoning.effort; reasoning tokens still count
+    against the completion budget, so the headroom logic applies too."""
+    route = respx.post(OR_URL).mock(
+        return_value=httpx.Response(200, json={"choices": [{"message": {"content": "Nairobi"}}]})
+    )
+    engine = AIEngine()
+    await engine.start()
+    try:
+        await _ask(
+            engine,
+            keys={"openrouter": "k"},
+            primary_provider="openrouter",
+            primary_model="deepseek/deepseek-r1:free",
+        )
+        body = json.loads(route.calls[0].request.content)
+        assert body["reasoning"] == {"effort": "low"}
+        assert "reasoning_effort" not in body
+        assert body["max_tokens"] == 48 + REASONING_HEADROOM_TOKENS
+    finally:
+        await engine.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_openrouter_reasoning_rejection_retries_without_it() -> None:
+    """A route that refuses the reasoning object must cost one retry, not
+    the answer — the parameter is dropped and the question re-asked."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if "reasoning" in body:
+            return httpx.Response(
+                400,
+                json={"error": {"message": "reasoning.effort is not supported on this route"}},
+            )
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": "Nairobi"}}]}
+        )
+
+    route = respx.post(OR_URL).mock(side_effect=handler)
+    engine = AIEngine()
+    await engine.start()
+    try:
+        result = await engine.answer_question(
+            text="Capital of Kenya?",
+            answer_style="giveaway",
+            primary_provider="openrouter",
+            primary_model="deepseek/deepseek-r1:free",
+            provider_keys={"openrouter": "k"},
+            local_math_enabled=False,
+        )
+        assert result.answered and result.answer == "Nairobi"
+        assert route.call_count == 2
+        second = json.loads(route.calls[1].request.content)
+        assert "reasoning" not in second
+    finally:
+        await engine.close()

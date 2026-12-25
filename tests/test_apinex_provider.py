@@ -248,12 +248,10 @@ async def test_testing_an_apinex_key_reports_account_state_and_answers() -> None
     assert "Wallet balance: $0.00" in detail
     assert "Free allowance left today: 1,240,000 tokens" in detail
     assert "Test question answered by free/deepseek-v4.1-flash: Paris" in detail
-    assert calls == [
-        "GET /v1/models",
-        "GET /v1/balance",
-        "GET /v1/subscription",
-        "POST /v1/chat/completions",
-    ]
+    # balance/subscription now race each other; models first, generation last.
+    assert calls[0] == "GET /v1/models"
+    assert calls[-1] == "POST /v1/chat/completions"
+    assert sorted(calls[1:-1]) == ["GET /v1/balance", "GET /v1/subscription"]
 
 
 @pytest.mark.asyncio
