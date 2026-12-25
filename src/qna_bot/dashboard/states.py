@@ -56,6 +56,11 @@ class DashboardStates(StatesGroup):
     waiting_sim_question = State()
     waiting_ai_key_update = State()
     waiting_custom_model_update = State()
+    #: Channel Q&A Mode prompts. The two halves are collected separately
+    #: because the source may be a username/link/channel id while the
+    #: destination must be a personal-account username.
+    waiting_channel_source = State()
+    waiting_channel_destination = State()
 
 
 def _state_names(group: type[StatesGroup]) -> tuple[str, ...]:
