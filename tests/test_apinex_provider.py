@@ -201,15 +201,34 @@ async def test_apinex_vision_models_send_openai_image_parts() -> None:
 
 
 @pytest.mark.asyncio
-async def test_testing_an_apinex_key_fetches_models_not_a_generation() -> None:
-    """Key validation must not spend a generation (or depend on one model's
-    free allowance): ``GET /v1/models`` with the key is the probe."""
+async def test_testing_an_apinex_key_reports_account_state_and_answers() -> None:
+    """A green key test that cannot chat is how "says OK, answers nothing"
+    happened. The probe now reports wallet/allowance and asks one tiny
+    question of the selected model."""
     from qna_bot.ai.engine import AIEngine
 
-    urls: list[str] = []
+    calls: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        urls.append(str(request.url))
+        calls.append(f"{request.method} {request.url.path}")
+        if request.url.path.endswith("/balance"):
+            return httpx.Response(200, json={"balance_usd": 0.0, "rpm": 15, "rpm_plan": "free"})
+        if request.url.path.endswith("/subscription"):
+            return httpx.Response(
+                200,
+                json={
+                    "mode": "free",
+                    "plan_label": "FREE",
+                    "tokens_remaining": 1_240_000,
+                    "resets_at_utc": "2026-12-26T00:00:00.000Z",
+                    "allowed": True,
+                },
+            )
+        if request.method == "POST":
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": "Paris"}, "finish_reason": "stop"}]},
+            )
         return httpx.Response(
             200,
             json={"data": [{"id": "free/deepseek-v4.1-flash"}, {"id": "gpt-6.2-sol"}]},
@@ -226,7 +245,57 @@ async def test_testing_an_apinex_key_fetches_models_not_a_generation() -> None:
 
     assert ok, detail
     assert "2 models" in detail
-    assert urls == ["https://api.apinex.bond/v1/models"]
+    assert "Wallet balance: $0.00" in detail
+    assert "Free allowance left today: 1,240,000 tokens" in detail
+    assert "Test question answered by free/deepseek-v4.1-flash: Paris" in detail
+    assert calls == [
+        "GET /v1/models",
+        "GET /v1/balance",
+        "GET /v1/subscription",
+        "POST /v1/chat/completions",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_apinex_key_test_warns_when_chat_is_rejected_despite_valid_key() -> None:
+    """402 + exhausted allowance: the key is valid (ok stays True so the
+    wizard saves it) but the detail must say chat is blocked and why —
+    previously this failure mode was total silence in groups."""
+    from qna_bot.ai.engine import AIEngine
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/balance"):
+            return httpx.Response(200, json={"balance_usd": 0.0, "rpm": 15})
+        if request.url.path.endswith("/subscription"):
+            return httpx.Response(
+                200, json={"mode": "free", "allowed": False, "tokens_remaining": 0}
+            )
+        if request.method == "POST":
+            return httpx.Response(
+                402,
+                json={
+                    "error": {
+                        "message": "Insufficient spendable balance or API-key allowance "
+                        "for the request's temporary reservation",
+                        "type": "billing_error",
+                    }
+                },
+            )
+        return httpx.Response(200, json={"data": [{"id": "free/deepseek-v4.1-flash"}]})
+
+    engine = AIEngine()
+    engine._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        ok, _latency, detail = await engine.test_connection(
+            "apinex", PROVIDERS["apinex"].default_model, KEY
+        )
+    finally:
+        await engine.close()
+
+    assert ok, detail
+    assert "refusing free-model requests" in detail
+    assert "Test question to free/deepseek-v4.1-flash failed: HTTP 402" in detail
+    assert "Insufficient spendable balance" in detail
 
 
 def test_apinex_vision_follows_the_upstream_family() -> None:
@@ -410,7 +479,7 @@ async def test_apinex_empty_completion_is_a_retry_not_a_silent_skip() -> None:
         await engine.close()
 
 
-async def _answer_via_apinex(handler):
+async def _answer_via_apinex(handler, primary_model="free/deepseek-v4.1-flash"):
     """Run one giveaway question through a mocked APInex transport."""
     import json
 
@@ -429,7 +498,7 @@ async def _answer_via_apinex(handler):
             text="What is the capital of Kenya?",
             answer_style="giveaway",
             primary_provider="apinex",
-            primary_model="free/deepseek-v4.1-flash",
+            primary_model=primary_model,
             provider_keys={"apinex": KEY},
             temperature=0.1,
             max_tokens=120,
@@ -543,3 +612,62 @@ async def test_apinex_max_tokens_rejection_retries_as_max_completion_tokens() ->
     assert result.answer == "Nairobi"
     assert "max_tokens" not in bodies[-1]
     assert bodies[-1]["max_completion_tokens"] >= 300
+
+
+@pytest.mark.asyncio
+async def test_apinex_model_specific_failure_rescues_with_default_model() -> None:
+    """A gated/retired saved pick must not dead-end every answer when the
+    provider's own default route works: retry once on the default model
+    (vision fallback route when a picture is attached)."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        body = json.loads(request.content)
+        if body.get("model") == "free/gemini-3.8-flash":
+            return httpx.Response(
+                403,
+                json={
+                    "error": {
+                        "message": "Model requires an active subscription",
+                        "type": "permission_error",
+                    }
+                },
+            )
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": "Nairobi"}, "finish_reason": "stop"}]}
+        )
+
+    result, bodies = await _answer_via_apinex(handler, primary_model="free/gemini-3.8-flash")
+
+    assert result.answered
+    assert result.answer == "Nairobi"
+    assert result.model == "free/deepseek-v4.1-flash"
+    assert [b["model"] for b in bodies] == [
+        "free/gemini-3.8-flash",
+        "free/deepseek-v4.1-flash",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_apinex_http_error_body_reaches_the_result() -> None:
+    """httpx's bare "402 Client Error" told the owner nothing. The gateway's
+    own message must reach the logs and the result error."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            402,
+            json={
+                "error": {
+                    "message": "Insufficient spendable balance or API-key allowance "
+                    "for the request's temporary reservation",
+                    "type": "billing_error",
+                }
+            },
+        )
+
+    result, _bodies = await _answer_via_apinex(handler)
+
+    assert not result.answered
+    assert "402" in (result.error or "")
+    assert "Insufficient spendable balance" in (result.error or "")

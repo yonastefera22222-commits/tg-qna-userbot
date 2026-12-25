@@ -247,6 +247,17 @@ def describe_key_failure(spec, key: str, detail: str) -> str:
             f"ℹ️ {spec.name} rejected this key. Make sure it was copied in full "
             f"and not revoked, then send a fresh one."
         )
+    if (
+        "402" in lowered
+        or "insufficient" in lowered
+        or "payment required" in lowered
+        or "allowance" in lowered
+    ):
+        return (
+            f"ℹ️ The key itself is fine; {spec.name} accepts it but blocks the "
+            "actual request — usually an empty wallet or an exhausted free "
+            "allowance. Top up or wait for the daily reset, then try again."
+        )
     if "429" in lowered or "rate limit" in lowered or "quota" in lowered:
         return (
             f"ℹ️ The key itself is fine; {spec.name} is rate-limiting it right "
