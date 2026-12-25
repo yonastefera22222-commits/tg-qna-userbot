@@ -24,6 +24,7 @@ SECRET_SETTING_KEYS = frozenset(
         "api_key_groq",
         "api_key_gemini",
         "api_key_openrouter",
+        "api_key_apinex",
         "api_key_mistral",
         "api_key_ocrspace",
         # Exness Trader API credentials. The private key signs every request,
