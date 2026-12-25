@@ -60,6 +60,16 @@ SKIP_TOKEN = "SKIP"
 #: Give the thought process room without letting the visible answer grow.
 REASONING_HEADROOM_TOKENS = 256
 
+#: APInex routes sometimes ignore effort scaling (GLM thinking is documented
+#: "always on"), so a default-depth trace on a trivia question can exceed
+#: the shared 256 headroom, truncate, and force a second full generation on
+#: retry — the slowest path there is. The ceiling costs nothing when the
+#: model stops early (billing is per generated token, and the free-route
+#: reservation on a few hundred extra tokens is negligible against the
+#: daily allowance), so APINex first attempts get roomier: 48 + 512 absorbs
+#: essentially any one-line thinking trace in a single generation.
+APINEX_REASONING_HEADROOM_TOKENS = 512
+
 #: Ethiopic script tokenizes at roughly one token per character, against about
 #: four characters per token for Latin. The same 48-token giveaway budget that
 #: fits a one-word English answer can therefore cut an Amharic sentence off
@@ -1466,8 +1476,16 @@ class AIEngine:
                 payload["reasoning_effort"] = effort
                 if effort in _GRADED_EFFORTS:
                     # Reasoning is billed as output tokens: without headroom the
-                    # answer gets cut off and comes back empty.
-                    payload["max_tokens"] = max_tokens + REASONING_HEADROOM_TOKENS
+                    # answer gets cut off and comes back empty. APInex gets the
+                    # larger headroom: some of its routes run default-depth
+                    # thinking regardless of effort, and a truncated first
+                    # attempt costs a second full generation.
+                    headroom = (
+                        APINEX_REASONING_HEADROOM_TOKENS
+                        if provider == "apinex"
+                        else REASONING_HEADROOM_TOKENS
+                    )
+                    payload["max_tokens"] = max_tokens + headroom
 
             resp = await self._post_with_speed_fallback(
                 f"{spec.base_url}/chat/completions",
