@@ -25,7 +25,7 @@ GROQ_MODEL_GONE = {
 def test_groq_default_is_a_live_free_model() -> None:
     """Groq retired every Llama model from the free tier on 2026-08-16."""
     groq = PROVIDERS["groq"]
-    assert groq.default_model == "openai/gpt-oss-120b"
+    assert groq.default_model == "openai/gpt-oss-20b"  # speed-first default; see providers.py
     preset_ids = {p.model_id for p in groq.presets}
     for dead in ("llama-3.3-70b-versatile", "llama-3.1-8b-instant"):
         assert dead not in preset_ids
@@ -55,7 +55,7 @@ def test_model_not_found_detection(body: dict, expected: bool) -> None:
 
 
 def test_retired_model_mapping() -> None:
-    assert retired_model_replacement("groq", "llama-3.3-70b-versatile") == "openai/gpt-oss-120b"
+    assert retired_model_replacement("groq", "llama-3.3-70b-versatile") == "openai/gpt-oss-20b"
     assert retired_model_replacement("groq", "llama-3.1-8b-instant") == "openai/gpt-oss-20b"
     assert retired_model_replacement("groq", "openai/gpt-oss-120b") is None
     assert retired_model_replacement("openai", "whatever") is None
@@ -79,10 +79,10 @@ async def test_key_test_recovers_from_retired_model() -> None:
         )
         assert ok is True, "a retired model must not be reported as a bad key"
         assert "Paris" in detail
-        assert "__MODEL_FALLBACK__:llama-3.3-70b-versatile->openai/gpt-oss-120b" in detail
+        assert "__MODEL_FALLBACK__:llama-3.3-70b-versatile->openai/gpt-oss-20b" in detail
         assert route.call_count == 2
         # Second request used the live model.
-        assert "openai/gpt-oss-120b" in route.calls[-1].request.content.decode()
+        assert "openai/gpt-oss-20b" in route.calls[-1].request.content.decode()
     finally:
         await engine.close()
 
@@ -130,6 +130,6 @@ async def test_runtime_answer_recovers_from_retired_saved_model() -> None:
         )
         assert res.answered is True
         assert res.answer == "Nairobi"
-        assert res.model == "openai/gpt-oss-120b"
+        assert res.model == "openai/gpt-oss-20b"
     finally:
         await engine.close()

@@ -64,19 +64,23 @@ PROVIDERS: dict[str, ProviderSpec] = {
         # Groq retired every Llama model from the free/developer tiers on
         # 2026-08-16 (llama-3.3-70b-versatile and llama-3.1-8b-instant are now
         # Enterprise-only), and shut down Llama 4 Scout and Qwen3 32B on
-        # 2026-07-17. The free plan today is gpt-oss + Qwen3.8.
-        default_model="openai/gpt-oss-120b",
+        # 2026-07-17. The free plan today is gpt-oss + Qwen3.8. The default
+        # is the 20B: at Fast/low effort the 120B's accuracy edge barely
+        # shows on short giveaway answers, while the 20B generates at
+        # roughly double the speed. Owners who want the flagship pick it
+        # in the model picker.
+        default_model="openai/gpt-oss-20b",
         key_prefixes=("gsk_",),
         presets=(
             ModelPreset(
-                "openai/gpt-oss-120b",
-                "GPT-OSS 120B",
-                "Groq's flagship free model — best accuracy, ~500 tok/s (Recommended)",
-            ),
-            ModelPreset(
                 "openai/gpt-oss-20b",
                 "GPT-OSS 20B",
-                "Fastest free model (~1000 tok/s) — ideal for speed giveaways",
+                "Fastest free model (~1000 tok/s) — ideal for speed giveaways (Recommended)",
+            ),
+            ModelPreset(
+                "openai/gpt-oss-120b",
+                "GPT-OSS 120B",
+                "Groq's flagship free model — best accuracy, ~500 tok/s",
             ),
             ModelPreset(
                 "qwen/qwen3.8-27b",
@@ -282,7 +286,7 @@ PROVIDERS: dict[str, ProviderSpec] = {
 #: error as "our default moved on" instead of blaming the owner's API key.
 RETIRED_MODELS: dict[str, dict[str, str]] = {
     "groq": {
-        "llama-3.3-70b-versatile": "openai/gpt-oss-120b",
+        "llama-3.3-70b-versatile": "openai/gpt-oss-20b",
         "llama-3.1-8b-instant": "openai/gpt-oss-20b",
         "meta-llama/llama-4-scout-17b-16e-instruct": "openai/gpt-oss-120b",
         "qwen/qwen3-32b": "openai/gpt-oss-120b",
