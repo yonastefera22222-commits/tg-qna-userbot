@@ -172,6 +172,62 @@ def _is_model_not_found(detail: str) -> bool:
     lowered = (detail or "").lower()
     return any(marker in lowered for marker in _MODEL_GONE_MARKERS)
 
+
+def _raise_for_status(resp: httpx.Response) -> None:
+    """Raise for status with the provider's own error text attached.
+
+    httpx's errors name only the status and URL — the gateway's actual
+    reason ({"error": {"message": ...}}) was swallowed, so a rejected
+    request read as a bare "402 Client Error" in the logs and the owner
+    had nothing actionable to look at.
+    """
+    if resp.status_code >= 400:
+        raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
+
+
+async def _apinex_json(client: httpx.AsyncClient, url: str, headers: dict) -> dict | None:
+    """Best-effort JSON GET for the APINex account endpoints; None on any failure."""
+    try:
+        resp = await client.get(url, headers=headers, timeout=10.0)
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        return data if isinstance(data, dict) else None
+    except Exception:  # noqa: BLE001 - diagnostics must never fail the probe
+        return None
+
+
+def _apinex_account_lines(balance: dict | None, subscription: dict | None) -> list[str]:
+    """One-screen account state from APINex's /balance + /subscription."""
+    lines: list[str] = []
+    if balance:
+        amount = balance.get("balance_usd")
+        if isinstance(amount, (int, float)):
+            lines.append(f"Wallet balance: ${amount:.2f}")
+        rpm = balance.get("rpm")
+        if isinstance(rpm, (int, float)):
+            lines.append(f"Limit: {int(rpm)} requests/min")
+    if subscription:
+        if subscription.get("allowed") is False:
+            lines.append(
+                "⚠️ APInex is refusing free-model requests right now (allowance "
+                "exhausted or no active plan) — top up the wallet or wait for "
+                "the 00:00 UTC reset."
+            )
+        elif subscription.get("mode") == "subscription":
+            label = subscription.get("plan_label") or subscription.get("plan") or "subscription"
+            expires = subscription.get("expires_at_utc")
+            lines.append(f"Plan: {label}" + (f" until {expires}" if expires else ""))
+        else:
+            remaining = subscription.get("tokens_remaining")
+            if isinstance(remaining, (int, float)):
+                line = f"Free allowance left today: {int(remaining):,} tokens"
+                resets = subscription.get("resets_at_utc")
+                if resets:
+                    line += f" (resets {resets})"
+                lines.append(line)
+    return lines
+
 _SYSTEM_PROMPTS: dict[str, str] = {
     "giveaway": (
         "You are an ultra-fast Telegram Q&A giveaway solver. "
@@ -652,11 +708,24 @@ class AIEngine:
 
                 # A model saved to the DB months ago may have been retired since.
                 # Retry the same provider once with its live default instead of
-                # silently failing every giveaway answer.
+                # silently failing every giveaway answer. APInex gets the same
+                # rescue for any model-specific failure (retired id, gated
+                # route, route-level parameter refusal): its catalog turns
+                # over fast and a saved pick can dead-end every answer.
                 replacement = retired_model_replacement(provider, model)
+                if not replacement and provider == "apinex":
+                    default_model = PROVIDERS["apinex"].default_model
+                    replacement = (
+                        vision_model_for("apinex", default_model)
+                        if image
+                        else default_model
+                    ) or default_model
                 if replacement and replacement != model:
                     logger.warning(
-                        "Model %s/%s is retired; retrying with %s", provider, model, replacement
+                        "Model %s/%s did not answer; retrying with %s",
+                        provider,
+                        model,
+                        replacement,
                     )
                     try:
                         raw_text = await self._call_provider(
@@ -718,10 +787,7 @@ class AIEngine:
             # one request it does, and it is what fails on a bad key.
             return await self._probe_ocr(api_key)
         if provider == "apinex":
-            # Validate with the model catalog instead of a generation: it
-            # proves the key, costs nothing, and cannot be confused with a
-            # free-allowance or wallet-balance failure on one model.
-            return await self._probe_apinex(api_key)
+            return await self._probe_apinex(api_key, model)
 
         ok, latency_ms, detail = await self._probe(provider, model, api_key)
         if ok:
@@ -803,37 +869,78 @@ class AIEngine:
             return False, elapsed_ms, f"Invalid API key or unreadable image: {errors}"
         return True, elapsed_ms, "Key accepted - OCR.space read the test image."
 
-    async def _probe_apinex(self, api_key: str) -> tuple[bool, int, str]:
-        """Test an APInex key against its authenticated model catalog."""
+    async def _probe_apinex(
+        self, api_key: str, model: str | None = None
+    ) -> tuple[bool, int, str]:
+        """Prove an APInex key — then prove chat actually answers through it.
+
+        The model catalog proves the key, but owners hit a nastier failure
+        mode: the key tests fine while every generation is rejected (empty
+        wallet, exhausted free allowance, gated route). That used to surface
+        as total silence in groups. So the probe also reports account state
+        from /balance + /subscription and asks one tiny question of the
+        selected model. A failed generation still returns ok=True — the key
+        *is* valid, and the wizard refuses to save keys whose test failed —
+        but the detail says exactly why answers will not flow.
+        """
         t0 = time.perf_counter()
         client = self._client or httpx.AsyncClient()
         own = self._client is None
+        base = PROVIDERS["apinex"].base_url
+        headers = {"Authorization": f"Bearer {api_key}"}
         try:
-            response = await client.get(
-                f"{PROVIDERS['apinex'].base_url}/models",
-                headers={"Authorization": f"Bearer {api_key}"},
-                timeout=10.0,
-            )
+            response = await client.get(f"{base}/models", headers=headers, timeout=10.0)
         except Exception as exc:  # noqa: BLE001
-            return False, int((time.perf_counter() - t0) * 1000), str(exc)
-        finally:
             if own:
                 await client.aclose()
-
-        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+            return False, int((time.perf_counter() - t0) * 1000), str(exc)
         if response.status_code != 200:
-            return False, elapsed_ms, f"HTTP {response.status_code}: {response.text[:200]}"
+            if own:
+                await client.aclose()
+            return (
+                False,
+                int((time.perf_counter() - t0) * 1000),
+                f"HTTP {response.status_code}: {response.text[:200]}",
+            )
         try:
             payload = response.json()
         except Exception:  # noqa: BLE001
-            return False, elapsed_ms, f"Unexpected response: {response.text[:200]}"
+            if own:
+                await client.aclose()
+            return (
+                False,
+                int((time.perf_counter() - t0) * 1000),
+                f"Unexpected response: {response.text[:200]}",
+            )
         entries = payload.get("data") or payload.get("models") or []
         count = sum(
             1
             for entry in entries
             if (entry.get("id") if isinstance(entry, dict) else entry)
         )
-        return True, elapsed_ms, f"Key accepted - APInex returned {count} models."
+        balance = await _apinex_json(client, f"{base}/balance", headers)
+        subscription = await _apinex_json(client, f"{base}/subscription", headers)
+        if own:
+            await client.aclose()
+
+        lines = [f"Key accepted - APInex returned {count} models."]
+        lines.extend(_apinex_account_lines(balance, subscription))
+        if model and self._client is not None:
+            try:
+                raw = await self._call_provider(
+                    provider="apinex",
+                    model=model,
+                    api_key=api_key,
+                    system_prompt=_SYSTEM_PROMPTS["giveaway"],
+                    user_prompt="What is the capital of France?",
+                    temperature=0.0,
+                    max_tokens=20,
+                )
+                cleaned = self._clean_output(raw, "giveaway") or raw.strip()
+                lines.append(f"Test question answered by {model}: {cleaned}")
+            except Exception as exc:  # noqa: BLE001 - report it, keep the key valid
+                lines.append(f"⚠️ Test question to {model} failed: {exc}")
+        return True, int((time.perf_counter() - t0) * 1000), "\n".join(lines)
 
     async def _probe(self, provider: str, model: str, api_key: str) -> tuple[bool, int, str]:
         t0 = time.perf_counter()
@@ -1368,7 +1475,7 @@ class AIEngine:
                 payload,
                 ("reasoning_effort", "temperature"),
             )
-            resp.raise_for_status()
+            _raise_for_status(resp)
             data = resp.json()
             choices = data.get("choices") or []
             if not choices:
@@ -1414,7 +1521,7 @@ class AIEngine:
                 ("generationConfig.thinkingConfig",),
                 params={"key": api_key},
             )
-            resp.raise_for_status()
+            _raise_for_status(resp)
             data = resp.json()
             candidates = data.get("candidates") or []
             if not candidates:
