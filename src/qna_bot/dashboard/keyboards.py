@@ -41,6 +41,7 @@ def main_dashboard_kb(global_enabled: bool, notify_on: bool) -> InlineKeyboardMa
     )
     b.button(text="🔄 Refresh", callback_data="dash:home")
     b.button(text="👥 Select & Configure Groups", callback_data="grp:list:0")
+    b.button(text="📡 Channel Q&A Mode", callback_data="chq:menu")
     b.button(text="🤖 AI Providers & Models", callback_data="ai:menu")
     b.button(text="🧪 Test Q&A Simulator", callback_data="dash:sim")
     b.button(text="📊 Stats & Recent Logs", callback_data="dash:stats")
@@ -49,7 +50,21 @@ def main_dashboard_kb(global_enabled: bool, notify_on: bool) -> InlineKeyboardMa
         callback_data="dash:toggle_notify",
     )
     b.button(text="⚙️ Account & Setup", callback_data="dash:account")
-    b.adjust(2, 1, 1, 2, 2)
+    b.adjust(2, 1, 1, 1, 2, 2)
+    return b.as_markup()
+
+
+def channel_mode_kb(enabled: bool) -> InlineKeyboardMarkup:
+    """Controls for the separate channel-source / DM-destination mode."""
+    b = InlineKeyboardBuilder()
+    b.button(
+        text="🔴 Turn OFF" if enabled else "🟢 Turn ON",
+        callback_data="chq:toggle",
+    )
+    b.button(text="✏️ Set source channel", callback_data="chq:set_source")
+    b.button(text="🎯 Set destination account", callback_data="chq:set_destination")
+    b.button(text="⬅️ Back", callback_data="dash:home")
+    b.adjust(1, 1, 1, 1)
     return b.as_markup()
 
 

@@ -21,10 +21,16 @@ from ...ai import week_window
 from ...ai.language import is_amharic
 from ...ai.providers import PROVIDERS, chat_provider_keys
 from ...storage.database import GroupConfig
+from ...userbot.channel_mode import normalize_channel_source, normalize_destination
 from ...userbot.filters import should_evaluate_message
 from ..context import AppContext, safe_edit_text
 from ..filters import NotACommand
-from ..keyboards import account_menu_kb, cancel_to_dashboard_kb, main_dashboard_kb
+from ..keyboards import (
+    account_menu_kb,
+    cancel_to_dashboard_kb,
+    channel_mode_kb,
+    main_dashboard_kb,
+)
 from ..states import DashboardStates
 
 router = Router(name="dashboard")
@@ -75,6 +81,193 @@ async def cb_toggle_notify(callback: CallbackQuery, ctx: AppContext, state: FSMC
     await ctx.db.set_setting("notify_on_answer", new_val)
     await callback.answer("🔔 Answer alerts ON" if new_val else "🔕 Answer alerts OFF")
     await _show_home(callback, ctx, state)
+
+
+# ----------------------------------------------------------------------
+# Channel Q&A Mode: questions from a channel, answers by DM
+# ----------------------------------------------------------------------
+
+
+def _channel_mode_status(ctx: AppContext) -> dict[str, object]:
+    status = ctx.userbot.channel_mode_status()
+    if isinstance(status, dict):
+        return status
+    return {
+        "enabled": False,
+        "source": None,
+        "destination": None,
+        "source_title": None,
+        "source_resolved": False,
+        "destination_resolved": False,
+        "resolved": False,
+        "error": None,
+    }
+
+
+def _channel_mode_text(status: dict[str, object]) -> str:
+    enabled = bool(status.get("enabled"))
+    source = str(status.get("source") or "")
+    destination = str(status.get("destination") or "")
+    source_title = str(status.get("source_title") or "")
+
+    if source:
+        source_line = f"📥 <b>Source channel:</b> <code>{html.escape(source)}</code>"
+        if status.get("source_resolved"):
+            if source_title and source_title != source:
+                source_line += f" — ✅ resolved as <b>{html.escape(source_title)}</b>"
+            else:
+                source_line += " — ✅ resolved"
+        else:
+            source_line += " — ⚠️ not resolved yet"
+    else:
+        source_line = "📥 <b>Source channel:</b> <i>not set</i>"
+
+    if destination:
+        destination_line = (
+            f"📤 <b>Destination account:</b> <code>{html.escape(destination)}</code>"
+        )
+        destination_line += (
+            " — ✅ resolved" if status.get("destination_resolved") else " — ⚠️ not resolved yet"
+        )
+    else:
+        destination_line = "📤 <b>Destination account:</b> <i>not set</i>"
+
+    lines = [
+        "📡 <b>Channel Q&A Mode</b>",
+        "",
+        "Questions are read from a <b>channel</b>. Every answer is sent as a "
+        "<b>private DM</b> to the destination account below; nothing is posted "
+        "back into the channel.",
+        "",
+        f"{'🟢' if enabled else '🔴'} <b>Status:</b> {'ON' if enabled else 'OFF'}",
+        source_line,
+        destination_line,
+    ]
+    error = str(status.get("error") or "").strip()
+    if error:
+        lines.append(f"\n⚠️ {html.escape(error)}")
+    lines.append(
+        "\n<i>The userbot account must already be joined to the source channel. "
+        "Group answering keeps working exactly as before.</i>"
+    )
+    return "\n".join(lines)
+
+
+async def _show_channel_mode(target: CallbackQuery | Message, ctx: AppContext) -> None:
+    status = _channel_mode_status(ctx)
+    text = _channel_mode_text(status)
+    kb = channel_mode_kb(bool(status.get("enabled")))
+    if isinstance(target, CallbackQuery) or hasattr(target, "message"):
+        await safe_edit_text(target, text, reply_markup=kb)  # type: ignore[arg-type]
+    else:
+        await target.answer(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+@router.callback_query(F.data.startswith("chq:"))
+async def cb_channel_mode(
+    callback: CallbackQuery, ctx: AppContext, state: FSMContext
+) -> None:
+    action = (callback.data or "").removeprefix("chq:")
+
+    if action == "menu":
+        await callback.answer()
+        await ctx.userbot.reload_cache()
+        await _show_channel_mode(callback, ctx)
+        return
+
+    if action == "toggle":
+        status = _channel_mode_status(ctx)
+        if bool(status.get("enabled")):
+            await ctx.db.set_setting("channel_mode_enabled", False)
+            await ctx.userbot.reload_cache()
+            await callback.answer("📡 Channel Q&A Mode OFF")
+            await _show_channel_mode(callback, ctx)
+            return
+
+        if not status.get("source") or not status.get("destination"):
+            await callback.answer(
+                "Set both the source channel and destination account first.",
+                show_alert=True,
+            )
+            return
+
+        await ctx.db.set_setting("channel_mode_enabled", True)
+        await ctx.userbot.reload_cache()
+        status = _channel_mode_status(ctx)
+        if status.get("resolved"):
+            await callback.answer("📡 Channel Q&A Mode ON")
+        else:
+            await callback.answer(
+                "Channel Q&A Mode is ON, but the source/destination could not "
+                "be resolved yet. Open this screen again after checking them.",
+                show_alert=True,
+            )
+        await _show_channel_mode(callback, ctx)
+        return
+
+    if action == "set_source":
+        await callback.answer()
+        await state.set_state(DashboardStates.waiting_channel_source)
+        await safe_edit_text(
+            callback,
+            "📥 <b>Set source channel</b>\n\n"
+            "Send the channel's <code>@username</code> (or a <code>t.me/...</code> link). "
+            "For a private channel, send its marked id (<code>-100...</code>).\n\n"
+            "The account running this userbot must already be joined to that channel.\n\n"
+            "<i>Send /cancel or tap Back when done.</i>",
+            reply_markup=cancel_to_dashboard_kb(),
+        )
+        return
+
+    if action == "set_destination":
+        await callback.answer()
+        await state.set_state(DashboardStates.waiting_channel_destination)
+        await safe_edit_text(
+            callback,
+            "🎯 <b>Set destination account</b>\n\n"
+            "Send the personal account's <code>@username</code>. Answers will be sent "
+            "to that account as private DMs.\n\n"
+            "That account must be able to receive a DM from the userbot account, and "
+            "it cannot be the userbot account itself.\n\n"
+            "<i>Send /cancel or tap Back when done.</i>",
+            reply_markup=cancel_to_dashboard_kb(),
+        )
+
+
+@router.message(NotACommand(), DashboardStates.waiting_channel_source)
+async def msg_channel_source(message: Message, ctx: AppContext, state: FSMContext) -> None:
+    normalized = normalize_channel_source(message.text or "")
+    if normalized is None:
+        await message.answer(
+            "⚠️ That is not a usable channel source. Send an <code>@username</code>, "
+            "a <code>t.me/...</code> link, or a marked channel id (<code>-100...</code>).",
+            reply_markup=cancel_to_dashboard_kb(),
+        )
+        return
+
+    await ctx.db.set_setting("channel_mode_source", normalized)
+    await state.clear()
+    await ctx.userbot.reload_cache()
+    await _show_channel_mode(message, ctx)
+
+
+@router.message(NotACommand(), DashboardStates.waiting_channel_destination)
+async def msg_channel_destination(
+    message: Message, ctx: AppContext, state: FSMContext
+) -> None:
+    normalized = normalize_destination(message.text or "")
+    if normalized is None:
+        await message.answer(
+            "⚠️ That is not a usable personal-account username. Send an "
+            "<code>@username</code> using Telegram's username rules.",
+            reply_markup=cancel_to_dashboard_kb(),
+        )
+        return
+
+    await ctx.db.set_setting("channel_mode_destination", normalized)
+    await state.clear()
+    await ctx.userbot.reload_cache()
+    await _show_channel_mode(message, ctx)
 
 
 # ----------------------------------------------------------------------
@@ -464,6 +657,9 @@ async def cmd_diag(message: Message, ctx: AppContext) -> None:
     groups = await ctx.db.list_groups()
     enabled = [g for g in groups if g.enabled]
     counters = ub.counters
+    channel_status = _channel_mode_status(ctx)
+    channel_enabled = bool(channel_status.get("enabled"))
+    channel_resolved = bool(channel_status.get("resolved"))
 
     lines = [
         "🩺 <b>Responder Diagnostics</b>",
@@ -481,12 +677,22 @@ async def cmd_diag(message: Message, ctx: AppContext) -> None:
             f"↩️ <b>Own messages skipped:</b> {counters['own_messages']} "
             "<i>(a userbot cannot answer itself)</i>"
         )
+    if channel_enabled:
+        channel_source = html.escape(str(channel_status.get("source") or "not set"))
+        channel_destination = html.escape(
+            str(channel_status.get("destination") or "not set")
+        )
+        channel_state = "resolved" if channel_resolved else "NOT resolved"
+        lines.append(
+            f"📡 <b>Channel Q&A:</b> <code>{channel_source}</code> → "
+            f"DM <code>{channel_destination}</code> · {channel_state}"
+        )
 
     # A brand-new deployment - a Render blueprint deploy especially - starts with
     # an empty group table: nothing is enabled until the owner opens the group
     # menu, which silently syncs. "Not responding" is then literally true and not
     # a bug, so say so here instead of leaving them to guess.
-    if not groups:
+    if not groups and not channel_resolved:
         lines.append(
             "⬛ <b>No groups synced yet</b> — the bot has nothing to answer in. "
             "Open /dashboard → 👥 Select &amp; Configure Groups: it syncs your "
@@ -670,7 +876,12 @@ async def cmd_diag(message: Message, ctx: AppContext) -> None:
         lines.append("🔴 Log the Telegram account in first (/start Step 2).")
     elif not global_on:
         lines.append("⏸ The responder is paused. Tap /dashboard → Resume Responder.")
-    elif not enabled:
+    elif channel_enabled and not channel_resolved:
+        lines.append(
+            "📡 Channel Q&A Mode is ON but its source/destination is not resolved. "
+            "Open /dashboard → 📡 Channel Q&A Mode and check the warning there."
+        )
+    elif not enabled and not channel_resolved:
         if not groups:
             lines.append(
                 "⬛ No groups are enabled — none have been synced yet. Tap /dashboard → "

@@ -11,14 +11,18 @@ import time
 from collections import deque
 from collections.abc import Awaitable, Callable
 
-from telethon import TelegramClient, events
+from telethon import TelegramClient, events, utils
 from telethon.errors import (
     ChatWriteForbiddenError,
     FloodWaitError,
     UserBannedInChannelError,
+    UserIsBlockedError,
+    UsernameNotOccupiedError,
+    UserPrivacyRestrictedError,
 )
 from telethon.sessions import StringSession
 from telethon.tl.types import (
+    Channel,
     ChannelParticipantsAdmins,
     Document,
     MessageMediaPhoto,
@@ -31,6 +35,7 @@ from ..ai.engine import AIEngine, AnswerResult
 from ..ai.providers import DEFAULT_SPEED_MODE, PROVIDERS
 from ..ai.text_cleanup import prepare_incoming, wants_inherited_image
 from ..storage.database import Database, GroupConfig
+from .channel_mode import normalize_channel_source, normalize_destination
 from .filters import describe_reason, should_evaluate_message
 from .first_comment import (
     FIRST_COMMENT_ANSWER,  # noqa: F401 - re-exported for older callers
@@ -122,6 +127,19 @@ class UserbotManager:
         # Fast in-memory runtime caches for sub-millisecond giveaway handling
         self._enabled_groups: dict[int, GroupConfig] = {}
         self._global_enabled: bool = True
+        # Channel Q&A mode is deliberately separate from the group table: its
+        # source is a channel (which group sync never imports) and its answers
+        # leave by DM, so it gets one resolved route plus one synthetic group
+        # configuration rather than a row in the Groups screen.
+        self._channel_mode_enabled: bool = False
+        self._channel_source: str | None = None
+        self._channel_destination: str | None = None
+        self._channel_source_id: int | None = None
+        self._channel_source_title: str | None = None
+        self._channel_destination_resolved: bool = False
+        self._channel_routes: dict[int, str] = {}
+        self._channel_group: GroupConfig | None = None
+        self._channel_mode_error: str | None = None
         # chat_id -> (fetched_at, admin_ids, verified). ``verified`` is False when
         # Telegram refused/failed to answer; an unverified empty set must never
         # be treated as "nobody is an admin".
@@ -176,11 +194,157 @@ class UserbotManager:
         self._global_enabled = bool(await self._db.get_setting("global_enabled", True))
         groups = await self._db.list_groups(only_enabled=True)
         self._enabled_groups = {g.chat_id: g for g in groups}
+        await self._reload_channel_mode()
         logger.info(
             "Userbot cache reloaded: global_enabled=%s, active_groups=%d",
             self._global_enabled,
             len(self._enabled_groups),
         )
+
+    def channel_mode_status(self) -> dict[str, object]:
+        """Current Channel Q&A configuration and resolution state for the UI."""
+        return {
+            "enabled": self._channel_mode_enabled,
+            "source": self._channel_source,
+            "destination": self._channel_destination,
+            "source_id": self._channel_source_id,
+            "source_title": self._channel_source_title,
+            "source_resolved": self._channel_source_id is not None,
+            "destination_resolved": self._channel_destination_resolved,
+            "resolved": bool(self._channel_routes),
+            "error": self._channel_mode_error,
+        }
+
+    async def _reload_channel_mode(self) -> None:
+        """Resolve the Channel Q&A source/destination from stored settings.
+
+        Resolution is deliberately fail-closed: if either side cannot be
+        positively identified as the right kind of Telegram entity, no route is
+        installed and the mode behaves exactly as if it were off. That stops a
+        typo from turning channel questions into DMs to the wrong account (or
+        posting them somewhere unexpected) while the owner is looking elsewhere.
+        """
+        self._channel_routes = {}
+        self._channel_group = None
+        self._channel_source_id = None
+        self._channel_source_title = None
+        self._channel_destination_resolved = False
+        self._channel_mode_error = None
+
+        values = await self._db.get_settings(
+            (
+                "channel_mode_enabled",
+                "channel_mode_source",
+                "channel_mode_destination",
+            )
+        )
+        self._channel_mode_enabled = values.get("channel_mode_enabled") is True
+        self._channel_source = normalize_channel_source(
+            str(values.get("channel_mode_source") or "")
+        )
+        self._channel_destination = normalize_destination(
+            str(values.get("channel_mode_destination") or "")
+        )
+
+        if self._channel_source is None and self._channel_destination is None:
+            return
+        if self._channel_source is None or self._channel_destination is None:
+            self._channel_mode_error = (
+                "Set both a source channel and a destination account."
+            )
+            return
+        if self._client is None or not self.is_connected:
+            self._channel_mode_error = (
+                "The Telegram userbot account is not connected, so the channel "
+                "and destination cannot be resolved yet."
+            )
+            return
+
+        try:
+            source_entity = await self._client.get_entity(self._channel_source)
+            if not isinstance(source_entity, Channel):
+                self._channel_mode_error = (
+                    f"{self._channel_source} resolved to a "
+                    f"{type(source_entity).__name__}, not a channel."
+                )
+                return
+            self._channel_source_id = int(utils.get_peer_id(source_entity))
+            self._channel_source_title = (
+                str(getattr(source_entity, "title", "") or "").strip()
+                or self._channel_source
+            )
+
+            destination_entity = await self._client.get_entity(
+                self._channel_destination
+            )
+            if not isinstance(destination_entity, User):
+                self._channel_mode_error = (
+                    f"{self._channel_destination} resolved to a "
+                    f"{type(destination_entity).__name__}, not a personal account."
+                )
+                return
+            if destination_entity.bot:
+                self._channel_mode_error = (
+                    f"{self._channel_destination} is a bot account, not a "
+                    "personal account."
+                )
+                return
+            if self._me_id is not None and int(destination_entity.id) == self._me_id:
+                self._channel_mode_error = (
+                    "The destination is the userbot account itself; choose a "
+                    "different personal account to receive answers."
+                )
+                return
+
+            destination_username = str(
+                getattr(destination_entity, "username", "") or ""
+            ).strip()
+            destination = (
+                f"@{destination_username}"
+                if destination_username
+                else self._channel_destination
+            )
+            self._channel_destination = destination
+            self._channel_destination_resolved = True
+
+            if self._channel_mode_enabled:
+                self._channel_routes = {self._channel_source_id: destination}
+                self._channel_group = GroupConfig(
+                    chat_id=self._channel_source_id,
+                    title=self._channel_source_title,
+                    username=(
+                        self._channel_source[1:]
+                        if self._channel_source.startswith("@")
+                        else None
+                    ),
+                    enabled=True,
+                    sender_filter="all",
+                    answer_style="giveaway",
+                    detection_mode="giveaway_aggressive",
+                    local_math_enabled=True,
+                    cooldown_seconds=0.0,
+                    human_delay_ms=0,
+                    reply_to_message=True,
+                    context_messages=0,
+                    vision_enabled=True,
+                    forex_enabled=False,
+                    forex_live_data=True,
+                )
+                logger.info(
+                    "Channel Q&A mode routed %s (%s) -> DM %s",
+                    self._channel_source,
+                    self._channel_source_id,
+                    destination,
+                )
+        except Exception as exc:  # noqa: BLE001 - a bad route must never break reload
+            self._channel_routes = {}
+            self._channel_group = None
+            self._channel_destination_resolved = False
+            self._channel_mode_error = (
+                f"Could not resolve the Channel Q&A source/destination "
+                f"({type(exc).__name__}: {exc})"
+            )[:240]
+            logger.warning("Channel Q&A resolution failed: %s", self._channel_mode_error)
 
     async def start_from_storage(self) -> bool:
         """Auto-connect userbot on startup if credentials & StringSession exist in DB."""
@@ -1280,6 +1444,13 @@ class UserbotManager:
         self._seen_count += 1
 
         group = self._enabled_groups.get(int(chat_id))
+        # Channel Q&A mode takes the source channel out of the group table:
+        # channels are not synced as groups, and when the owner points the
+        # mode at a chat that is also a configured group, the separate mode's
+        # contract ("answer privately, never post here") still wins.
+        channel_destination = self._channel_routes.get(int(chat_id))
+        if channel_destination is not None and self._channel_group is not None:
+            group = self._channel_group
         if group is None or not group.enabled:
             self._record(
                 chat_id,
@@ -1533,12 +1704,24 @@ class UserbotManager:
         self._last_reply_ts[int(chat_id)] = time.monotonic()
 
         try:
-            if group.reply_to_message:
+            if channel_destination is not None:
+                if self._client is None:
+                    raise RuntimeError("userbot client is not connected")
+                await self._client.send_message(channel_destination, result.answer)
+            elif group.reply_to_message:
                 await event.reply(result.answer)
             else:
                 await event.respond(result.answer)
         except FloodWaitError as exc:
             logger.warning("FloodWaitError (%ss) replying in %s", exc.seconds, group.title)
+            if channel_destination is not None:
+                self._record(
+                    chat_id,
+                    event.sender_id,
+                    text,
+                    "skip:dm_failed",
+                    f"FloodWait {exc.seconds}s sending DM to {channel_destination}",
+                )
             if self._notify_owner:
                 safe_title = html.escape(group.title)
                 await self._notify_owner(
@@ -1546,7 +1729,40 @@ class UserbotManager:
                     "Consider increasing cooldown slightly."
                 )
             return
+        except (
+            UserIsBlockedError,
+            UserPrivacyRestrictedError,
+            UsernameNotOccupiedError,
+        ) as exc:
+            if channel_destination is not None:
+                logger.warning(
+                    "Could not DM Channel Q&A answer to %s: %s",
+                    channel_destination,
+                    exc,
+                )
+                self._record(
+                    chat_id,
+                    event.sender_id,
+                    text,
+                    "skip:dm_failed",
+                    f"could not DM {channel_destination}: {type(exc).__name__}",
+                )
+            else:
+                logger.exception("Failed sending reply in %s: %s", group.title, exc)
+            return
         except (ChatWriteForbiddenError, UserBannedInChannelError):
+            if channel_destination is not None:
+                logger.warning(
+                    "Telegram refused the Channel Q&A DM to %s.", channel_destination
+                )
+                self._record(
+                    chat_id,
+                    event.sender_id,
+                    text,
+                    "skip:dm_failed",
+                    f"Telegram refused DM to {channel_destination}",
+                )
+                return
             logger.warning("Cannot write in group %s; disabling it.", group.title)
             group.enabled = False
             await self._db.save_group(group)
@@ -1559,16 +1775,31 @@ class UserbotManager:
                 )
             return
         except Exception as exc:
-            logger.exception("Failed sending reply in %s: %s", group.title, exc)
+            if channel_destination is not None:
+                logger.exception(
+                    "Failed sending Channel Q&A DM to %s: %s", channel_destination, exc
+                )
+                self._record(
+                    chat_id,
+                    event.sender_id,
+                    text,
+                    "skip:dm_failed",
+                    f"could not DM {channel_destination}: {type(exc).__name__}",
+                )
+            else:
+                logger.exception("Failed sending reply in %s: %s", group.title, exc)
             return
 
         self._answered_count += 1
+        answer_detail = f"{result.provider}/{result.model} in {result.latency_ms}ms"
+        if channel_destination is not None:
+            answer_detail += f" -> DM {channel_destination}"
         self._record(
             chat_id,
             event.sender_id,
             text,
             "answered",
-            f"{result.provider}/{result.model} in {result.latency_ms}ms",
+            answer_detail,
         )
 
         # Record log in SQLite
