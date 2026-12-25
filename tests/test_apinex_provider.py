@@ -344,9 +344,9 @@ def test_apinex_routes_get_graded_reasoning_effort() -> None:
 @pytest.mark.asyncio
 async def test_apinex_payload_carries_effort_and_reasoning_headroom() -> None:
     """Reasoning tokens count against max_tokens at the gateway, so the
-    graded effort must widen the request ceiling (48 -> 304), exactly as
-    the Groq reasoning routes already do."""
-    from qna_bot.ai.engine import REASONING_HEADROOM_TOKENS, AIEngine
+    graded effort must widen the request ceiling (48 -> 560; larger than Groq's 256
+    because some APInex routes ignore effort scaling — see the constant)."""
+    from qna_bot.ai.engine import APINEX_REASONING_HEADROOM_TOKENS, AIEngine
 
     engine = AIEngine()
     captured: dict = {}
@@ -380,7 +380,7 @@ async def test_apinex_payload_carries_effort_and_reasoning_headroom() -> None:
         await engine.close()
 
     assert captured["payload"]["reasoning_effort"] == "low"
-    assert captured["payload"]["max_tokens"] == 48 + REASONING_HEADROOM_TOKENS
+    assert captured["payload"]["max_tokens"] == 48 + APINEX_REASONING_HEADROOM_TOKENS
 
 
 @pytest.mark.asyncio
@@ -520,7 +520,7 @@ async def test_apinex_thinking_model_survives_the_giveaway_ceiling() -> None:
 
         body = json.loads(request.content)
         limit = body.get("max_tokens") or body.get("max_completion_tokens") or 0
-        if limit < 300:
+        if limit < 400:
             return httpx.Response(
                 200,
                 json={
@@ -548,8 +548,10 @@ async def test_apinex_thinking_model_survives_the_giveaway_ceiling() -> None:
 
     assert result.answered
     assert result.answer == "Nairobi"
+    # One generation, not a truncate-and-retry pair: the retry is the slow path.
+    assert len(bodies) == 1
     assert bodies[0]["reasoning_effort"] == "low"
-    assert bodies[0]["max_tokens"] >= 300
+    assert bodies[0]["max_tokens"] >= 400
 
 
 @pytest.mark.asyncio
