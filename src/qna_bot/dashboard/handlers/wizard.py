@@ -184,7 +184,7 @@ async def _show_wizard_welcome(target: Message | CallbackQuery, ctx: AppContext,
         "<b>What you'll set up (4 quick steps):</b>\n"
         "1️⃣ Telegram API ID &amp; Hash (from <code>my.telegram.org</code>)\n"
         "2️⃣ Connect your Telegram account (secure OTP keypad)\n"
-        "3️⃣ Pick a fast, free AI provider (Groq / Gemini / OpenRouter)\n"
+        "3️⃣ Pick a fast, free AI provider (Groq / Gemini / OpenRouter / Mistral / APInex)\n"
         "4️⃣ Select which group chats to answer questions in\n\n"
         "🔒 <i>Sensitive messages (keys, passwords) are auto-deleted and encrypted at rest.</i>"
     )
@@ -221,7 +221,8 @@ async def _show_ai_step(target: Message | CallbackQuery, ctx: AppContext, state:
         "⚡ <b>Groq</b> — Fastest free inference (~200-400ms, best for speed giveaways)\n"
         "🧠 <b>Google Gemini</b> — Very accurate free tier (Flash-Lite / Flash)\n"
         "🌐 <b>OpenRouter</b> — Wide catalog of free models + auto-free router\n"
-        "🌪️ <b>Mistral AI</b> — Free tier with Pixtral for reading screenshots"
+        "🌪️ <b>Mistral AI</b> — Free tier with Pixtral for reading screenshots\n"
+        "🧩 <b>APInex</b> — One sk-apx key for many models; live models are fetched with your key"
     )
     kb = provider_picker_kb("wiz_ai", configured_keys=keys, answer_providers_only=True)
     if isinstance(target, CallbackQuery):

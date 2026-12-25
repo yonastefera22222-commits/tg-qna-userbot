@@ -169,6 +169,48 @@ PROVIDERS: dict[str, ProviderSpec] = {
             ),
         ),
     ),
+    "apinex": ProviderSpec(
+        slug="apinex",
+        name="APInex",
+        emoji="🧩",
+        signup_url="https://apinex.bond/keys",
+        base_url="https://api.apinex.bond/v1",
+        # A free-category DeepSeek route is the sensible default: fast and
+        # cheap to probe. Free-category eligibility still follows APInex's
+        # daily allowance / subscription rules for the account's key.
+        default_model="free/deepseek-v4.1-flash",
+        key_prefixes=("sk-apx",),
+        capabilities=frozenset({"chat", "vision"}),
+        presets=(
+            ModelPreset(
+                "free/deepseek-v4.1-flash",
+                "DeepSeek V4.1 Flash (Free)",
+                "Fast free-category workhorse (allowance rules apply)",
+            ),
+            ModelPreset(
+                "free/glm-5.3-flash",
+                "GLM-5.3 Flash (Free)",
+                "Fast free-category model for short giveaway answers",
+            ),
+            ModelPreset(
+                "free/gemini-3.8-flash",
+                "Gemini 3.8 Flash (Free)",
+                "Free-category Gemini + reads images",
+                supports_vision=True,
+            ),
+            ModelPreset(
+                "free/gpt-6-luna",
+                "GPT-6 Luna (Free)",
+                "Free-category GPT route + reads images",
+                supports_vision=True,
+            ),
+            ModelPreset(
+                "deepseek-v4-flash",
+                "DeepSeek V4 Flash",
+                "Paid wallet fallback ($0.05 / 1M at last check)",
+            ),
+        ),
+    ),
     "mistral": ProviderSpec(
         slug="mistral",
         name="Mistral AI",
@@ -265,6 +307,7 @@ VISION_MODEL: dict[str, str] = {
     "groq": "qwen/qwen3.8-27b",
     "gemini": "gemini-3.5-flash-lite",
     "mistral": "pixtral-12b-latest",
+    "apinex": "free/gemini-3.8-flash",
 }
 
 
@@ -290,6 +333,16 @@ def supports_vision(provider: str, model: str) -> bool:
         # doubt rather than silently dropping the picture from the request.
         lowered = model.lower()
         return "pixtral" in lowered or "mistral" in lowered
+    if provider == "apinex":
+        # APInex is a gateway: vision follows the upstream family, not the
+        # gateway. Gemini and Claude routes take images, as do the GPT
+        # Luna/Sol/Astra routes; DeepSeek/GLM text routes do not.
+        lowered = model.lower()
+        if "gemini" in lowered or "claude" in lowered:
+            return True
+        return "gpt-" in lowered and any(
+            tag in lowered for tag in ("luna", "sol", "astra")
+        )
     return False
 
 
@@ -447,5 +500,56 @@ async def fetch_live_models(
         ]
         models.sort()
         return ["openrouter/free", *models[: max(0, limit - 1)]]
+
+    if provider == "apinex":
+        resp = await client.get(
+            f"{spec.base_url}/models",
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=10.0,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        entries = payload.get("data") or payload.get("models") or []
+        # APInex is one gateway for chat, decisions, media and tool
+        # endpoints. The picker must only offer ids that can answer through
+        # /chat/completions, so non-chat families are filtered by id here.
+        skip_terms = (
+            "embed",
+            "image",
+            "video",
+            "audio",
+            "tts",
+            "stt",
+            "speech",
+            "transcri",
+            "translate",
+            "drex",
+            "jev",
+            "decision",
+        )
+        models: list[str] = []
+        for entry in entries:
+            model_id = entry if isinstance(entry, str) else entry.get("id")
+            if not isinstance(model_id, str) or not model_id:
+                continue
+            if any(term in model_id.lower() for term in skip_terms):
+                continue
+            models.append(model_id)
+
+        # Default first, then free-category routes, then paid routes. The
+        # dashboard picker only shows a pageful, and a giveaway bot should
+        # spend the daily free allowance before anyone's wallet balance.
+        ordered: list[str] = []
+        seen: set[str] = set()
+        candidates = [
+            spec.default_model,
+            *sorted(m for m in models if m.startswith("free/")),
+            *sorted(m for m in models if not m.startswith("free/")),
+        ]
+        for model_id in candidates:
+            if model_id in models and model_id not in seen:
+                ordered.append(model_id)
+                seen.add(model_id)
+        return ordered[:limit]
 
     return []

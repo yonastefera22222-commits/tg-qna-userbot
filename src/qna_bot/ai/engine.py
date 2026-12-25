@@ -687,6 +687,11 @@ class AIEngine:
             # always fail. Send it a tiny generated image instead: that is the
             # one request it does, and it is what fails on a bad key.
             return await self._probe_ocr(api_key)
+        if provider == "apinex":
+            # Validate with the model catalog instead of a generation: it
+            # proves the key, costs nothing, and cannot be confused with a
+            # free-allowance or wallet-balance failure on one model.
+            return await self._probe_apinex(api_key)
 
         ok, latency_ms, detail = await self._probe(provider, model, api_key)
         if ok:
@@ -767,6 +772,38 @@ class AIEngine:
             errors = body.get("ErrorMessage") or body.get("ErrorDetails") or "unknown error"
             return False, elapsed_ms, f"Invalid API key or unreadable image: {errors}"
         return True, elapsed_ms, "Key accepted - OCR.space read the test image."
+
+    async def _probe_apinex(self, api_key: str) -> tuple[bool, int, str]:
+        """Test an APInex key against its authenticated model catalog."""
+        t0 = time.perf_counter()
+        client = self._client or httpx.AsyncClient()
+        own = self._client is None
+        try:
+            response = await client.get(
+                f"{PROVIDERS['apinex'].base_url}/models",
+                headers={"Authorization": f"Bearer {api_key}"},
+                timeout=10.0,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return False, int((time.perf_counter() - t0) * 1000), str(exc)
+        finally:
+            if own:
+                await client.aclose()
+
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        if response.status_code != 200:
+            return False, elapsed_ms, f"HTTP {response.status_code}: {response.text[:200]}"
+        try:
+            payload = response.json()
+        except Exception:  # noqa: BLE001
+            return False, elapsed_ms, f"Unexpected response: {response.text[:200]}"
+        entries = payload.get("data") or payload.get("models") or []
+        count = sum(
+            1
+            for entry in entries
+            if (entry.get("id") if isinstance(entry, dict) else entry)
+        )
+        return True, elapsed_ms, f"Key accepted - APInex returned {count} models."
 
     async def _probe(self, provider: str, model: str, api_key: str) -> tuple[bool, int, str]:
         t0 = time.perf_counter()
@@ -1259,9 +1296,10 @@ class AIEngine:
             # sent a question it will never answer.
             raise ValueError(f"Provider {provider} cannot answer questions")
 
-        if provider in ("groq", "openrouter", "mistral"):
-            # Mistral's chat completions are OpenAI-shaped, images included, so
-            # it rides this branch rather than growing a third request builder.
+        if provider in ("groq", "openrouter", "mistral", "apinex"):
+            # Mistral and APInex chat completions are OpenAI-shaped, images
+            # included, so they ride this branch rather than growing another
+            # request builder.
             headers = {
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
