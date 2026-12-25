@@ -235,7 +235,10 @@ def test_apinex_vision_follows_the_upstream_family() -> None:
     assert supports_vision("apinex", "free/gpt-6-luna") is True
     assert supports_vision("apinex", "free/deepseek-v4.1-flash") is False
     assert supports_vision("apinex", "gpt-6.1-terra") is False
-    assert vision_model_for("apinex", "free/deepseek-v4.1-flash") == "free/gemini-3.8-flash"
+    # The automatic vision fallback must be a route a free-allowance key may
+    # use: free/gemini-3.8-flash is allowFree=false in APInex's public
+    # catalog (subscription-gated), free/gpt-6-luna is allowFree=true.
+    assert vision_model_for("apinex", "free/deepseek-v4.1-flash") == "free/gpt-6-luna"
 
 
 def test_apinex_appears_in_the_answer_and_key_pickers() -> None:
@@ -254,3 +257,289 @@ def test_apinex_appears_in_the_answer_and_key_pickers() -> None:
     key_data = [row[0].callback_data for row in key_kb.inline_keyboard]
     assert any(str(d).endswith(":apinex") for d in key_data)
     assert len(key_data) == len(PROVIDERS)
+
+
+def test_apinex_routes_get_graded_reasoning_effort() -> None:
+    """APInex chat routes are thinking models and its docs sanction the
+    low|medium|high vocabulary. Without an effort, default-depth thinking
+    spends the giveaway token ceiling on reasoning_content before any
+    answer text exists - the bot stayed silent on every APINex model."""
+    from qna_bot.ai.providers import reasoning_effort_for
+
+    assert reasoning_effort_for("apinex", "free/deepseek-v4.1-flash", "fast") == "low"
+    assert reasoning_effort_for("apinex", "free/deepseek-v4.1-flash", "balanced") == "medium"
+    assert reasoning_effort_for("apinex", "free/deepseek-v4.1-flash", "smart") == "high"
+    assert reasoning_effort_for("apinex", "free/gpt-6-luna", "fast") == "low"
+
+
+@pytest.mark.asyncio
+async def test_apinex_payload_carries_effort_and_reasoning_headroom() -> None:
+    """Reasoning tokens count against max_tokens at the gateway, so the
+    graded effort must widen the request ceiling (48 -> 304), exactly as
+    the Groq reasoning routes already do."""
+    from qna_bot.ai.engine import REASONING_HEADROOM_TOKENS, AIEngine
+
+    engine = AIEngine()
+    captured: dict = {}
+
+    class _Resp:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {"choices": [{"message": {"content": "Nairobi"}}]}
+
+        def raise_for_status(self):
+            return None
+
+    async def fake_post(url, headers, payload, drop_paths, params=None):
+        captured["payload"] = payload
+        return _Resp()
+
+    engine._post_with_speed_fallback = fake_post  # type: ignore[method-assign]
+    try:
+        await engine._call_provider(
+            provider="apinex",
+            model="free/deepseek-v4.1-flash",
+            api_key=KEY,
+            system_prompt="sys",
+            user_prompt="What is the capital of Kenya?",
+            temperature=0.0,
+            max_tokens=48,
+        )
+    finally:
+        await engine.close()
+
+    assert captured["payload"]["reasoning_effort"] == "low"
+    assert captured["payload"]["max_tokens"] == 48 + REASONING_HEADROOM_TOKENS
+
+
+@pytest.mark.asyncio
+async def test_apinex_list_shaped_content_is_flattened() -> None:
+    """Gateways fronting several upstreams sometimes answer with content
+    parts. str() on that list used to be posted to the group verbatim."""
+    from qna_bot.ai.engine import AIEngine
+
+    engine = AIEngine()
+
+    class _Resp:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": [
+                                {"type": "text", "text": "Nai"},
+                                {"type": "text", "text": "robi"},
+                            ]
+                        },
+                        "finish_reason": "stop",
+                    }
+                ]
+            }
+
+        def raise_for_status(self):
+            return None
+
+    async def fake_post(url, headers, payload, drop_paths, params=None):
+        return _Resp()
+
+    engine._post_with_speed_fallback = fake_post  # type: ignore[method-assign]
+    try:
+        out = await engine._call_provider(
+            provider="apinex",
+            model="free/deepseek-v4.1-flash",
+            api_key=KEY,
+            system_prompt="sys",
+            user_prompt="What is the capital of Kenya?",
+            temperature=0.0,
+            max_tokens=20,
+        )
+    finally:
+        await engine.close()
+
+    assert out == "Nairobi"
+
+
+@pytest.mark.asyncio
+async def test_apinex_empty_completion_is_a_retry_not_a_silent_skip() -> None:
+    """A thinking route that stops with only reasoning_content has not
+    decided the question is not a question - it never produced an answer.
+    The old "" return fell into the SKIP path and the bot said nothing,
+    fallback provider or not."""
+    from qna_bot.ai.engine import AIEngine, _TruncatedAnswerError
+
+    engine = AIEngine()
+
+    class _Resp:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {
+                "choices": [
+                    {
+                        "message": {"content": "", "reasoning_content": "still thinking"},
+                        "finish_reason": "stop",
+                    }
+                ]
+            }
+
+        def raise_for_status(self):
+            return None
+
+    async def fake_post(url, headers, payload, drop_paths, params=None):
+        return _Resp()
+
+    engine._post_with_speed_fallback = fake_post  # type: ignore[method-assign]
+    try:
+        with pytest.raises(_TruncatedAnswerError):
+            await engine._call_provider(
+                provider="apinex",
+                model="free/deepseek-v4.1-flash",
+                api_key=KEY,
+                system_prompt="sys",
+                user_prompt="What is the capital of Kenya?",
+                temperature=0.0,
+                max_tokens=20,
+            )
+    finally:
+        await engine.close()
+
+
+async def _answer_via_apinex(handler):
+    """Run one giveaway question through a mocked APInex transport."""
+    import json
+
+    from qna_bot.ai.engine import AIEngine
+
+    bodies: list[dict] = []
+
+    def recording(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return handler(request)
+
+    engine = AIEngine()
+    engine._client = httpx.AsyncClient(transport=httpx.MockTransport(recording))
+    try:
+        result = await engine.answer_question(
+            text="What is the capital of Kenya?",
+            answer_style="giveaway",
+            primary_provider="apinex",
+            primary_model="free/deepseek-v4.1-flash",
+            provider_keys={"apinex": KEY},
+            temperature=0.1,
+            max_tokens=120,
+            speed_mode="fast",
+        )
+    finally:
+        await engine.close()
+    return result, bodies
+
+
+@pytest.mark.asyncio
+async def test_apinex_thinking_model_survives_the_giveaway_ceiling() -> None:
+    """The reported failure: a thinking model spends the whole output
+    budget on reasoning and the bot never answers. With the effort and
+    headroom the first request already leaves room to finish."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        body = json.loads(request.content)
+        limit = body.get("max_tokens") or body.get("max_completion_tokens") or 0
+        if limit < 300:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {"content": "", "reasoning_content": "thinking..."},
+                            "finish_reason": "length",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {"content": "Nairobi", "reasoning_content": "short"},
+                        "finish_reason": "stop",
+                    }
+                ]
+            },
+        )
+
+    result, bodies = await _answer_via_apinex(handler)
+
+    assert result.answered
+    assert result.answer == "Nairobi"
+    assert bodies[0]["reasoning_effort"] == "low"
+    assert bodies[0]["max_tokens"] >= 300
+
+
+@pytest.mark.asyncio
+async def test_apinex_temperature_rejection_retries_without_temperature() -> None:
+    """APInex passes temperature only 'when supported by the model': its
+    GPT reasoning routes 400 on a custom value. One retry without it must
+    still produce the answer."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        body = json.loads(request.content)
+        if "temperature" in body:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "Unsupported value: 'temperature' does not support 0.1 with this model",
+                        "type": "invalid_request_error",
+                    }
+                },
+            )
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": "Nairobi"}, "finish_reason": "stop"}]}
+        )
+
+    result, bodies = await _answer_via_apinex(handler)
+
+    assert result.answered
+    assert result.answer == "Nairobi"
+    assert "temperature" not in bodies[-1]
+
+
+@pytest.mark.asyncio
+async def test_apinex_max_tokens_rejection_retries_as_max_completion_tokens() -> None:
+    """Reasoning routes reject the deprecated max_tokens name. The retry
+    must re-send the same limit as max_completion_tokens."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        body = json.loads(request.content)
+        if "max_tokens" in body:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.",
+                        "type": "invalid_request_error",
+                    }
+                },
+            )
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": "Nairobi"}, "finish_reason": "stop"}]}
+        )
+
+    result, bodies = await _answer_via_apinex(handler)
+
+    assert result.answered
+    assert result.answer == "Nairobi"
+    assert "max_tokens" not in bodies[-1]
+    assert bodies[-1]["max_completion_tokens"] >= 300

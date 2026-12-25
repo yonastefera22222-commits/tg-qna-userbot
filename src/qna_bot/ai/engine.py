@@ -118,6 +118,30 @@ def _gemini_parts(prompt: str, image: bytes | None, mime: str) -> list[dict]:
     return parts
 
 
+def _message_text(message: dict) -> str:
+    """Flatten an OpenAI-style message's content into plain text.
+
+    Most gateways answer with a string, but aggregators fronting several
+    upstreams sometimes return content parts (``[{"type": "text", ...}]``).
+    ``str()`` on that list was posted to the group verbatim — a Python repr
+    where the answer should be.
+    """
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict):
+                text = part.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+        return "".join(parts)
+    return str(content or "")
+
+
 #: Error bodies that mean our *speed* parameters were rejected, not the request.
 _SPEED_REJECTION_MARKERS = (
     "reasoning_effort",
@@ -125,6 +149,12 @@ _SPEED_REJECTION_MARKERS = (
     "thinkingconfig",
     "thinkingconfig.thinkinglevel",
 )
+
+#: Parameter names a gateway may refuse by name. Reasoning routes behind
+#: aggregators (APInex's GPT routes pass through to OpenAI) reject a custom
+#: ``temperature`` and the deprecated ``max_tokens`` outright — hard 400s
+#: that used to cost the whole answer.
+_PARAM_REJECTION_MARKERS = ("temperature", "max_tokens", "max_completion_tokens")
 
 
 def _is_speed_rejection(detail: str) -> bool:
@@ -943,9 +973,14 @@ class AIEngine:
 
         A rejected ``reasoning_effort``/``thinkingConfig`` must not cost the
         user an answer, and must not fall through to a slower fallback provider.
+        The same one-retry rescue covers the other parameters reasoning
+        routes refuse by name: a custom ``temperature`` is dropped, and a
+        rejected ``max_tokens`` is re-sent as ``max_completion_tokens``.
         """
         resp = await self.client.post(url, headers=headers, json=payload, params=params)
-        if resp.status_code != 400 or not _is_speed_rejection(resp.text):
+        lowered = (resp.text or "").lower()
+        param_rejected = any(marker in lowered for marker in _PARAM_REJECTION_MARKERS)
+        if resp.status_code != 400 or not (_is_speed_rejection(resp.text) or param_rejected):
             return resp
 
         retry_payload = copy.deepcopy(payload)
@@ -958,9 +993,12 @@ class AIEngine:
                 node.pop(leaf, None)
             except (KeyError, TypeError):
                 continue
+        limit_rejected = "max_tokens" in lowered or "max_completion_tokens" in lowered
+        if limit_rejected and "max_tokens" in retry_payload:
+            retry_payload["max_completion_tokens"] = retry_payload.pop("max_tokens")
 
         logger.info(
-            "Provider rejected the speed parameter (%s); retrying at its default. %s",
+            "Provider rejected a request parameter (%s); retrying without it. %s",
             ", ".join(drop_paths),
             resp.text[:160],
         )
@@ -1325,13 +1363,16 @@ class AIEngine:
                     payload["max_tokens"] = max_tokens + REASONING_HEADROOM_TOKENS
 
             resp = await self._post_with_speed_fallback(
-                f"{spec.base_url}/chat/completions", headers, payload, ("reasoning_effort",)
+                f"{spec.base_url}/chat/completions",
+                headers,
+                payload,
+                ("reasoning_effort", "temperature"),
             )
             resp.raise_for_status()
             data = resp.json()
             choices = data.get("choices") or []
             if not choices:
-                return ""
+                raise _TruncatedAnswerError(f"{provider}/{model} returned no completion")
             choice = choices[0]
             if choice.get("finish_reason") == "length":
                 # The answer was cut off mid-thought. Posting the fragment is
@@ -1340,7 +1381,16 @@ class AIEngine:
                 raise _TruncatedAnswerError(
                     f"{provider}/{model} hit the {max_tokens}-token ceiling"
                 )
-            return str(choice.get("message", {}).get("content") or "")
+            text = _message_text(choice.get("message") or {})
+            if not text.strip():
+                # Thinking routes can spend the whole budget inside
+                # reasoning_content and stop with no visible answer. An
+                # empty completion is not a SKIP decision — the model never
+                # got to decide — so widen the ceiling on retry and let the
+                # fallback have its turn instead of returning "" into the
+                # silent-skip path.
+                raise _TruncatedAnswerError(f"{provider}/{model} returned an empty completion")
+            return text
 
         if provider == "gemini":
             url = f"{spec.base_url}/models/{model}:generateContent"

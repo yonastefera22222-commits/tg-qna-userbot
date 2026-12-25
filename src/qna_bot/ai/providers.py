@@ -307,7 +307,11 @@ VISION_MODEL: dict[str, str] = {
     "groq": "qwen/qwen3.8-27b",
     "gemini": "gemini-3.5-flash-lite",
     "mistral": "pixtral-12b-latest",
-    "apinex": "free/gemini-3.8-flash",
+    # free/gemini-3.8-flash is subscription-gated on APInex (allowFree=false
+    # in the public catalog): a free-allowance key gets a billing error on
+    # every photo question. free/gpt-6-luna is allowFree=true and reads
+    # images, so it is the safe automatic fallback.
+    "apinex": "free/gpt-6-luna",
 }
 
 
@@ -400,6 +404,17 @@ def reasoning_effort_for(provider: str, model: str, effort: str) -> str | None:
         if "flash-lite" in lowered or "3.6" in lowered:
             return "minimal" if effort == "fast" else "low"
         return "low"
+
+    if provider == "apinex":
+        # APInex is a gateway whose chat routes are thinking models almost
+        # to a one (DeepSeek V4, GLM 5.3, GPT-6, Gemini 3.8, Claude), and its
+        # docs sanction exactly the low|medium|high vocabulary. Leaving this
+        # unset ran each model's default-depth thinking on every giveaway:
+        # reasoning tokens count against max_tokens, so the 48-token
+        # giveaway ceiling was spent entirely inside reasoning_content and
+        # the reply came back empty. The engine's speed fallback drops the
+        # parameter again if a particular route rejects it by name.
+        return {"fast": "low", "balanced": "medium"}.get(effort, "high")
 
     # OpenRouter free routes vary; leave their defaults alone.
     return None
