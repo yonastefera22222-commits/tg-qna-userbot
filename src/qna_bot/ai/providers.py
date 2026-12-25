@@ -367,6 +367,23 @@ def vision_model_for(provider: str, model: str) -> str | None:
 GROQ_GRADED_EFFORT_MODELS = ("openai/gpt-oss",)
 GROQ_QWEN_EFFORT_MODELS = ("qwen/qwen3",)
 
+#: OpenRouter routes that think at their default depth unless told otherwise.
+#: Their free tier is mostly reasoning models (R1, QwQ, o-series, GPT-5), and
+#: OpenRouter accepts a reasoning effort on exactly these families. Sending
+#: it also buys the engine's reasoning headroom; non-reasoning routes get no
+#: parameter at all, as before.
+OPENROUTER_REASONING_MODELS = (
+    "deepseek-r1",
+    "qwq",
+    "gpt-5",
+    "/o1",
+    "/o3",
+    "/o4",
+    "o1-",
+    "o3-",
+    "o4-",
+)
+
 
 def reasoning_effort_for(provider: str, model: str, effort: str) -> str | None:
     """Map a generic speed/smart effort onto what this model actually accepts.
@@ -416,7 +433,11 @@ def reasoning_effort_for(provider: str, model: str, effort: str) -> str | None:
         # parameter again if a particular route rejects it by name.
         return {"fast": "low", "balanced": "medium"}.get(effort, "high")
 
-    # OpenRouter free routes vary; leave their defaults alone.
+    if provider == "openrouter":
+        if any(tag in lowered for tag in OPENROUTER_REASONING_MODELS):
+            return {"fast": "low", "balanced": "medium"}.get(effort, "high")
+        return None
+
     return None
 
 

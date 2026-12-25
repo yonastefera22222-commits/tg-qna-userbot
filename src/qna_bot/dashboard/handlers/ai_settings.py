@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 
 from aiogram import F, Router
@@ -501,14 +502,22 @@ async def cb_ai_benchmark(callback: CallbackQuery, ctx: AppContext) -> None:
         "⚡ <b>Provider Speed Benchmark</b>\n"
         f"<i>Prompt: 'What is the capital of France?' · mode: {speed_mode}</i>\n"
     ]
-    for slug, api_key in keys.items():
+    async def _bench_one(slug: str, api_key: str):
         spec = PROVIDERS[slug]
         model = primary_m if slug == primary_p else spec.default_model
+        ok, ms, detail = await ctx.ai.test_connection(slug, model, api_key)
+        return spec, model, ok, ms, detail
+
+    # The providers are independent; benchmark them together instead of
+    # paying each round trip in turn. gather preserves the report order.
+    bench_results = await asyncio.gather(
+        *(_bench_one(slug, key) for slug, key in keys.items())
+    )
+    for spec, model, ok, ms, detail in bench_results:
         # A reader is benchmarked on reading, not on a trivia answer it cannot
         # give - so it is measured with an image and labelled with its latency,
         # never as "Answer:".
         is_reader = "chat" not in spec.capabilities
-        ok, ms, detail = await ctx.ai.test_connection(slug, model, api_key)
         if ok and is_reader:
             lines.append(
                 f"✅ {spec.emoji} <b>{spec.name}</b> · "

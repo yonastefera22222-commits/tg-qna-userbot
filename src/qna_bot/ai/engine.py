@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import copy
 import io
@@ -155,6 +156,7 @@ def _message_text(message: dict) -> str:
 #: Error bodies that mean our *speed* parameters were rejected, not the request.
 _SPEED_REJECTION_MARKERS = (
     "reasoning_effort",
+    "reasoning",
     "thinking_level",
     "thinkingconfig",
     "thinkingconfig.thinkinglevel",
@@ -438,7 +440,7 @@ class AIEngine:
         # transcription and any model answer upload the same smaller image
         # instead of the original phone-sized one.
         if image:
-            prepared = prepare_image(image, mime=image_mime)
+            prepared = await asyncio.to_thread(prepare_image, image, mime=image_mime)
             image = prepared.data
             image_mime = prepared.mime
         #: True when `asked` is what the picture itself says, rather than a
@@ -836,7 +838,7 @@ class AIEngine:
             sample = buffer.getvalue()
         except Exception:  # noqa: BLE001 - a missing Pillow must not block a key
             sample = _MINIMAL_PNG
-        prepared = prepare_image(sample, mime="image/png")
+        prepared = await asyncio.to_thread(prepare_image, sample, mime="image/png")
 
         client = self._client or httpx.AsyncClient()
         own = self._client is None
@@ -928,8 +930,10 @@ class AIEngine:
             for entry in entries
             if (entry.get("id") if isinstance(entry, dict) else entry)
         )
-        balance = await _apinex_json(client, f"{base}/balance", headers)
-        subscription = await _apinex_json(client, f"{base}/subscription", headers)
+        balance, subscription = await asyncio.gather(
+            _apinex_json(client, f"{base}/balance", headers),
+            _apinex_json(client, f"{base}/subscription", headers),
+        )
         if own:
             await client.aclose()
 
@@ -1356,7 +1360,7 @@ class AIEngine:
             # string at the cost of a round trip.
             return remembered
 
-        prepared = prepare_image(image, mime=image_mime)
+        prepared = await asyncio.to_thread(prepare_image, image, mime=image_mime)
 
         # A dedicated OCR service first: reading words off a screenshot is what
         # it does, in one request with no generation to wait for. If it returns
@@ -1369,7 +1373,11 @@ class AIEngine:
             # question, trading accuracy for speed without saying so.
             ocr_text = self._clean_transcription(
                 await ocr_space_read(
-                    prepared.data, api_key=ocr_api_key, mime=prepared.mime, timeout=6.0
+                    prepared.data,
+                    api_key=ocr_api_key,
+                    mime=prepared.mime,
+                    timeout=6.0,
+                    client=self._client,
                 )
             )
             if ocr_text and self._has_answerable_text(ocr_text):
@@ -1473,7 +1481,10 @@ class AIEngine:
                 "max_tokens": max_tokens,
             }
             if effort:
-                payload["reasoning_effort"] = effort
+                if provider == "openrouter":
+                    payload["reasoning"] = {"effort": effort}
+                else:
+                    payload["reasoning_effort"] = effort
                 if effort in _GRADED_EFFORTS:
                     # Reasoning is billed as output tokens: without headroom the
                     # answer gets cut off and comes back empty. APInex gets the
@@ -1491,7 +1502,7 @@ class AIEngine:
                 f"{spec.base_url}/chat/completions",
                 headers,
                 payload,
-                ("reasoning_effort", "temperature"),
+                ("reasoning_effort", "reasoning", "temperature"),
             )
             _raise_for_status(resp)
             data = resp.json()
