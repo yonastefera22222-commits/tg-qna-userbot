@@ -139,11 +139,13 @@ class _FakeTelegramClient:
         self.entities = entities or {}
         self.send_error = send_error
         self.sent: list[tuple[object, object]] = []
+        self.resolved_refs: list[object] = []
 
     def is_connected(self) -> bool:
         return True
 
     async def get_entity(self, ref):
+        self.resolved_refs.append(ref)
         value = self.entities[ref]
         if isinstance(value, Exception):
             raise value
@@ -357,6 +359,30 @@ async def test_destination_must_be_a_personal_account(tmp_path) -> None:
         assert client.sent == []
         assert ai_calls == []
         assert mgr.recent_decisions[-1]["outcome"] == "skip:group_not_enabled"
+    finally:
+        await engine.close()
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_channel_resolution_is_paused_during_a_pending_login(tmp_path) -> None:
+    """OTP safety: Channel Q&A must not add Telegram calls mid-login.
+
+    ``reload_cache`` is shared by the dashboard and by login attach, so the new
+    mode's entity lookups are skipped entirely while a phone login is pending.
+    The route resolves on the next reload after login completes.
+    """
+    db, engine, mgr, client, _ai_calls = await _manager(tmp_path)
+    try:
+        client.resolved_refs.clear()
+        mgr._login = SimpleNamespace(has_pending=True)  # type: ignore[assignment]
+
+        await mgr.reload_cache()
+
+        assert client.resolved_refs == []
+        status = mgr.channel_mode_status()
+        assert status["resolved"] is False
+        assert "login is in progress" in str(status["error"])
     finally:
         await engine.close()
         await db.close()

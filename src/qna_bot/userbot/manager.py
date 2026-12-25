@@ -253,6 +253,16 @@ class UserbotManager:
                 "Set both a source channel and a destination account."
             )
             return
+        if self._login.has_pending:
+            # Channel resolution is a nicety; a phone login is not. Pause every
+            # entity lookup while an OTP is in flight so this mode cannot add
+            # Telegram calls (or flood-wait sleeps) to the login path. The next
+            # reload after login completes resolves the route normally.
+            self._channel_mode_error = (
+                "Channel Q&A resolution is paused while a Telegram login is "
+                "in progress."
+            )
+            return
         if self._client is None or not self.is_connected:
             self._channel_mode_error = (
                 "The Telegram userbot account is not connected, so the channel "
