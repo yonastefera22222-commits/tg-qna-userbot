@@ -117,7 +117,12 @@ def test_a_photo_answer_is_cleaned_with_the_same_rules() -> None:
 
     from qna_bot.ai.engine import AIEngine as Engine
 
-    source = inspect.getsource(Engine.answer_question)
+    # The attempt loop was extracted into _run_single_attempt; the pin now
+    # covers both, which is where every return path carrying model text
+    # actually lives.
+    source = inspect.getsource(Engine.answer_question) + inspect.getsource(
+        Engine._run_single_attempt
+    )
     # Every return path that carries model text is cleaned, and no branch is
     # guarded by `if image:` - otherwise a photo answer could bypass the rules
     # that every other answer gets.

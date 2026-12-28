@@ -1748,17 +1748,35 @@ class UserbotManager:
         # Load active AI settings in two queries rather than eight. On every
         # answered message this used to be ~8 serialised SQLite round-trips
         # before the request could even be built.
-        provider_keys = await self._db.get_all_provider_keys()
-        settings = await self._db.get_settings(
-            (
-                "primary_provider",
-                "primary_model",
-                "fallback_provider",
-                "fallback_model",
-                "ai_temperature",
-                "ai_max_tokens",
-                "ai_speed_mode",
-            )
+        # Start the photo download now so it races the settings reads
+        # below: every cheap gate has already passed, and the bytes are
+        # needed whatever the settings say. (Previously the download
+        # started only after both reads, serialising the two trips.)
+        download_task: asyncio.Task[tuple[bytes | None, str]] | None = None
+        if has_image:
+            if self._message_has_image(event):
+                download_task = asyncio.create_task(self._download_image(event))
+            else:
+                assert replied is not None  # implied by `has_image` above
+                download_task = asyncio.create_task(
+                    self._download_message_image(replied, event)
+                )
+
+        # Independent reads: run them together instead of serialising two
+        # SQLite round-trips ahead of every model call.
+        provider_keys, settings = await asyncio.gather(
+            self._db.get_all_provider_keys(),
+            self._db.get_settings(
+                (
+                    "primary_provider",
+                    "primary_model",
+                    "fallback_provider",
+                    "fallback_model",
+                    "ai_temperature",
+                    "ai_max_tokens",
+                    "ai_speed_mode",
+                )
+            ),
         )
         primary_provider = str(settings.get("primary_provider", "groq"))
         default_model = PROVIDERS.get(primary_provider, PROVIDERS["groq"]).default_model
@@ -1769,15 +1787,11 @@ class UserbotManager:
         max_tokens = int(settings.get("ai_max_tokens", 120))
         speed_mode = str(settings.get("ai_speed_mode", DEFAULT_SPEED_MODE))
 
-        # Fetch the photo (bounded) only after every cheap gate has passed.
+        # Collect the photo the download task fetched alongside the reads.
         image_bytes: bytes | None = None
         mime = "image/jpeg"
-        if has_image:
-            if self._message_has_image(event):
-                image_bytes, mime = await self._download_image(event)
-            else:
-                assert replied is not None  # implied by `has_image` above
-                image_bytes, mime = await self._download_message_image(replied, event)
+        if download_task is not None:
+            image_bytes, mime = await download_task
             if image_bytes is None:
                 self._record(
                     chat_id,

@@ -11,7 +11,11 @@ import httpx
 import pytest
 import respx
 
-from qna_bot.ai.engine import KEEPALIVE_EXPIRY_SECONDS, REASONING_HEADROOM_TOKENS, AIEngine
+from qna_bot.ai.engine import (
+    KEEPALIVE_EXPIRY_SECONDS,
+    REASONING_HEADROOM_TOKENS,
+    AIEngine,
+)
 from qna_bot.ai.providers import (
     DEFAULT_SPEED_MODE,
     PROVIDERS,
@@ -402,3 +406,80 @@ async def test_openrouter_reasoning_rejection_retries_without_it() -> None:
         assert "reasoning" not in second
     finally:
         await engine.close()
+
+
+# ---------------------------------------------------------------------------
+# Sequential attempts: one provider at a time, fallback only on failure
+# ---------------------------------------------------------------------------
+
+
+def _stub_engine(calls: list[str], *, delays=None, fail=(), texts=None) -> AIEngine:
+    """An engine whose provider calls are stubbed per-provider.
+
+    delays: seconds each provider's call sleeps. fail: providers raising
+    instead of answering. texts: provider -> reply text (default "Nairobi").
+    """
+    delays = delays or {}
+    texts = texts or {}
+    engine = AIEngine()
+
+    async def fake_call(**kwargs):
+        provider = kwargs["provider"]
+        calls.append(provider)
+        if provider in fail:
+            raise RuntimeError(f"HTTP 500: {provider} down")
+        await asyncio.sleep(delays.get(provider, 0.0))
+        return texts.get(provider, "Nairobi")
+
+    engine._call_provider = fake_call  # type: ignore[method-assign]
+    return engine
+
+
+async def _sequential_ask(engine: AIEngine, **overrides):
+    kwargs = {
+        "text": "Capital of Kenya?",
+        "answer_style": "giveaway",
+        "primary_provider": "groq",
+        "primary_model": "openai/gpt-oss-20b",
+        "fallback_provider": "gemini",
+        "fallback_model": "gemini-3.5-flash-lite",
+        "provider_keys": {"groq": "k", "gemini": "k"},
+        "local_math_enabled": False,
+        "speed_mode": "fast",
+    }
+    kwargs.update(overrides)
+    return await engine.answer_question(**kwargs)
+
+
+@pytest.mark.asyncio
+async def test_slow_primary_is_waited_for_not_raced() -> None:
+    """No speculative second call: a slow primary that eventually answers
+    wins, and the fallback is never started alongside it."""
+    calls: list[str] = []
+    engine = _stub_engine(calls, delays={"groq": 0.3})
+    res = await _sequential_ask(engine)
+    assert res.answered and res.provider == "groq"
+    assert calls == ["groq"]
+
+
+@pytest.mark.asyncio
+async def test_primary_failure_then_fallback_runs() -> None:
+    """Fallback is a failure path, not a race: it runs after the primary
+    has actually failed."""
+    calls: list[str] = []
+    engine = _stub_engine(calls, fail={"groq"})
+    res = await _sequential_ask(engine)
+    assert res.answered and res.provider == "gemini"
+    assert res.used_fallback is True
+    assert calls == ["groq", "gemini"]
+
+
+@pytest.mark.asyncio
+async def test_primary_skip_is_final() -> None:
+    """A SKIP from the primary means "not a question"; the fallback is
+    never consulted to second-guess it."""
+    calls: list[str] = []
+    engine = _stub_engine(calls, texts={"groq": "SKIP"})
+    res = await _sequential_ask(engine)
+    assert not res.answered
+    assert calls == ["groq"]

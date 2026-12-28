@@ -240,6 +240,7 @@ def _apinex_account_lines(balance: dict | None, subscription: dict | None) -> li
                 lines.append(line)
     return lines
 
+
 _SYSTEM_PROMPTS: dict[str, str] = {
     "giveaway": (
         "You are an ultra-fast Telegram Q&A giveaway solver. "
@@ -379,6 +380,34 @@ class AIEngine:
                     keepalive_expiry=KEEPALIVE_EXPIRY_SECONDS,
                 ),
             )
+        asyncio.create_task(self._prewarm_connections())
+
+    async def _prewarm_connections(self) -> None:
+        """Open one pooled connection per provider host at startup.
+
+        The first question after a boot otherwise pays a TLS + HTTP/2
+        handshake on top of generation. These GETs are unauthenticated and
+        expected to 4xx — the point is the connection, which then sits in
+        the keepalive pool. Best-effort: every failure is silent.
+        """
+        if self._client is None:
+            return
+
+        async def _warm(spec) -> None:
+            try:
+                await self._client.get(f"{spec.base_url}/models", timeout=3.0)
+            except Exception:  # noqa: BLE001 - warming is best-effort only
+                return
+
+        # Concurrently: warming one slow host must not postpone the others,
+        # because the first question after boot may need any of them.
+        await asyncio.gather(
+            *(
+                _warm(spec)
+                for spec in PROVIDERS.values()
+                if "chat" in spec.capabilities
+            )
+        )
 
     async def close(self) -> None:
         if self._client is not None:
@@ -634,78 +663,196 @@ class AIEngine:
         if detect_language(text) == "am":
             effective_max_tokens += AMHARIC_TOKEN_HEADROOM
 
+        return await self._run_attempts(
+            attempts=attempts,
+            primary_provider=primary_provider,
+            primary_model=primary_model,
+            t0=t0,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            temperature=temperature,
+            effective_max_tokens=effective_max_tokens,
+            image=image,
+            answer_image=self._image_for_answer(image, asked, asked_from_image),
+            image_mime=image_mime,
+            speed_mode=speed_mode,
+            answer_style=answer_style,
+            text=text,
+            context_lines=context_lines,
+            asked_from_image=asked_from_image,
+            forex_group=forex_group,
+        )
+
+    async def _run_attempts(
+        self,
+        *,
+        attempts: list[tuple[str, str, str]],
+        primary_provider: str,
+        primary_model: str,
+        t0: float,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float,
+        effective_max_tokens: int,
+        image: bytes | None,
+        answer_image: bytes | None,
+        image_mime: str,
+        speed_mode: str,
+        answer_style: str,
+        text: str,
+        context_lines,
+        asked_from_image: bool,
+        forex_group: bool,
+    ) -> AnswerResult:
+        """Run the configured attempts sequentially, in configured order.
+
+        There is deliberately no racing/hedging: the fallback runs only
+        after the primary has failed (including its own same-provider
+        rescue inside :meth:`_run_single_attempt`). A primary SKIP is
+        final and the fallback is never consulted for it. One provider
+        call is in flight at a time for a question, so a question costs
+        one primary call on the healthy path and nothing is spent on a
+        speculative second model.
+        """
+        shared = {
+            "system_prompt": system_prompt,
+            "user_prompt": user_prompt,
+            "temperature": temperature,
+            "effective_max_tokens": effective_max_tokens,
+            "image": image,
+            "answer_image": answer_image,
+            "image_mime": image_mime,
+            "speed_mode": speed_mode,
+            "answer_style": answer_style,
+            "text": text,
+            "context_lines": context_lines,
+            "asked_from_image": asked_from_image,
+            "forex_group": forex_group,
+        }
+
         last_error: str | None = None
         for idx, (provider, model, api_key) in enumerate(attempts):
-            attempt_t0 = time.perf_counter()
+            kind, result, error = await self._run_single_attempt(
+                idx=idx, provider=provider, model=model, api_key=api_key, **shared
+            )
+            if kind != "failed":
+                assert result is not None
+                return result
+            last_error = error
+
+        return AnswerResult(
+            answered=False,
+            answer=None,
+            provider=primary_provider,
+            model=primary_model,
+            latency_ms=int((time.perf_counter() - t0) * 1000),
+            error=last_error,
+        )
+
+    async def _run_single_attempt(
+        self,
+        *,
+        idx: int,
+        provider: str,
+        model: str,
+        api_key: str,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float,
+        effective_max_tokens: int,
+        image: bytes | None,
+        answer_image: bytes | None,
+        image_mime: str,
+        speed_mode: str,
+        answer_style: str,
+        text: str,
+        context_lines,
+        asked_from_image: bool,
+        forex_group: bool,
+    ) -> tuple[str, AnswerResult | None, str | None]:
+        """One provider attempt, including its truncation/refusal/rescue retries.
+
+        Returns ("answered", result, None), ("skip", result, None) when the
+        model judged the message not-a-question, or ("failed", None, error)
+        after every same-provider retry. Never raises for provider errors
+        (cancellation still propagates).
+        """
+        attempt_t0 = time.perf_counter()
+        try:
             try:
-                try:
-                    raw_text = await self._call_provider(
-                        provider=provider,
-                        model=model,
-                        api_key=api_key,
-                        system_prompt=system_prompt,
-                        user_prompt=user_prompt,
-                        temperature=temperature,
-                        max_tokens=effective_max_tokens,
-                        image=self._image_for_answer(image, asked, asked_from_image),
-                        image_mime=image_mime,
-                        speed_mode=speed_mode,
-                    )
-                except _TruncatedAnswerError:
-                    # One retry with a ceiling wide enough to finish. Posting the
-                    # fragment instead would look like a confident wrong answer.
-                    logger.info("Answer truncated at %s tokens; retrying with room", effective_max_tokens)
-                    raw_text = await self._call_provider(
-                        provider=provider,
-                        model=model,
-                        api_key=api_key,
-                        system_prompt=system_prompt,
-                        user_prompt=user_prompt,
-                        temperature=temperature,
-                        max_tokens=effective_max_tokens * 3,
-                        image=image,
-                        image_mime=image_mime,
-                        speed_mode=speed_mode,
-                    )
+                raw_text = await self._call_provider(
+                    provider=provider,
+                    model=model,
+                    api_key=api_key,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    temperature=temperature,
+                    max_tokens=effective_max_tokens,
+                    image=answer_image,
+                    image_mime=image_mime,
+                    speed_mode=speed_mode,
+                )
+            except _TruncatedAnswerError:
+                # One retry with a ceiling wide enough to finish. Posting the
+                # fragment instead would look like a confident wrong answer.
+                logger.info("Answer truncated at %s tokens; retrying with room", effective_max_tokens)
+                raw_text = await self._call_provider(
+                    provider=provider,
+                    model=model,
+                    api_key=api_key,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    temperature=temperature,
+                    max_tokens=effective_max_tokens * 3,
+                    image=image,
+                    image_mime=image_mime,
+                    speed_mode=speed_mode,
+                )
+            elapsed_ms = int((time.perf_counter() - attempt_t0) * 1000)
+            cleaned = self._clean_output(raw_text, answer_style)
+
+            # A refusal is not an answer when a picture is attached. The
+            # reported failure was exactly this: a legible poster plus a
+            # "What is the answer" caption came back "No live data" - twice,
+            # because two members asked. The model declined to quote a price
+            # it was told not to invent while the price sat in the image it
+            # was given. Ask once more with the picture framed as the source.
+            if image and is_refusal(cleaned):
+                retried = await self._retry_from_image(
+                    provider=provider,
+                    model=model,
+                    api_key=api_key,
+                    text=text,
+                    context_lines=context_lines,
+                    answer_style=answer_style,
+                    temperature=temperature,
+                    max_tokens=effective_max_tokens,
+                    image=image,
+                    image_mime=image_mime,
+                    speed_mode=speed_mode,
+                    from_image=asked_from_image,
+                    forex_group=forex_group,
+                )
+                if retried is not None:
+                    cleaned = self._clean_output(retried, answer_style)
                 elapsed_ms = int((time.perf_counter() - attempt_t0) * 1000)
-                cleaned = self._clean_output(raw_text, answer_style)
 
-                # A refusal is not an answer when a picture is attached. The
-                # reported failure was exactly this: a legible poster plus a
-                # "What is the answer" caption came back "No live data" - twice,
-                # because two members asked. The model declined to quote a price
-                # it was told not to invent while the price sat in the image it
-                # was given. Ask once more with the picture framed as the source.
-                if image and is_refusal(cleaned):
-                    retried = await self._retry_from_image(
-                        provider=provider,
-                        model=model,
-                        api_key=api_key,
-                        text=text,
-                        context_lines=context_lines,
-                        answer_style=answer_style,
-                        temperature=temperature,
-                        max_tokens=effective_max_tokens,
-                        image=image,
-                        image_mime=image_mime,
-                        speed_mode=speed_mode,
-                        from_image=asked_from_image,
-                        forex_group=forex_group,
-                    )
-                    if retried is not None:
-                        cleaned = self._clean_output(retried, answer_style)
-                    elapsed_ms = int((time.perf_counter() - attempt_t0) * 1000)
-
-                if cleaned is None:
-                    return AnswerResult(
+            if cleaned is None:
+                return (
+                    "skip",
+                    AnswerResult(
                         answered=False,
                         answer=None,
                         provider=provider,
                         model=model,
                         latency_ms=elapsed_ms,
                         used_fallback=idx > 0,
-                    )
-                return AnswerResult(
+                    ),
+                    None,
+                )
+            return (
+                "answered",
+                AnswerResult(
                     answered=True,
                     answer=cleaned,
                     provider=provider,
@@ -713,49 +860,53 @@ class AIEngine:
                     latency_ms=elapsed_ms,
                     used_fallback=idx > 0,
                     language=detect_language(text),
-                )
-            except Exception as exc:
-                last_error = f"{provider}/{model}: {exc}"
-                logger.warning("AI provider attempt failed (%s): %s", provider, exc)
+                ),
+                None,
+            )
+        except Exception as exc:
+            last_error = f"{provider}/{model}: {exc}"
+            logger.warning("AI provider attempt failed (%s): %s", provider, exc)
 
-                # A model saved to the DB months ago may have been retired since.
-                # Retry the same provider once with its live default instead of
-                # silently failing every giveaway answer. APInex gets the same
-                # rescue for any model-specific failure (retired id, gated
-                # route, route-level parameter refusal): its catalog turns
-                # over fast and a saved pick can dead-end every answer.
-                replacement = retired_model_replacement(provider, model)
-                if not replacement and provider == "apinex":
-                    default_model = PROVIDERS["apinex"].default_model
-                    replacement = (
-                        vision_model_for("apinex", default_model)
-                        if image
-                        else default_model
-                    ) or default_model
-                if replacement and replacement != model:
-                    logger.warning(
-                        "Model %s/%s did not answer; retrying with %s",
-                        provider,
-                        model,
-                        replacement,
+            # A model saved to the DB months ago may have been retired since.
+            # Retry the same provider once with its live default instead of
+            # silently failing every giveaway answer. APInex gets the same
+            # rescue for any model-specific failure (retired id, gated
+            # route, route-level parameter refusal): its catalog turns
+            # over fast and a saved pick can dead-end every answer.
+            replacement = retired_model_replacement(provider, model)
+            if not replacement and provider == "apinex":
+                default_model = PROVIDERS["apinex"].default_model
+                replacement = (
+                    vision_model_for("apinex", default_model)
+                    if image
+                    else default_model
+                ) or default_model
+            if replacement and replacement != model:
+                logger.warning(
+                    "Model %s/%s did not answer; retrying with %s",
+                    provider,
+                    model,
+                    replacement,
+                )
+                try:
+                    raw_text = await self._call_provider(
+                        provider=provider,
+                        model=replacement,
+                        api_key=api_key,
+                        system_prompt=system_prompt,
+                        user_prompt=user_prompt,
+                        temperature=temperature,
+                        max_tokens=effective_max_tokens,
+                        image=image,
+                        image_mime=image_mime,
+                        speed_mode=speed_mode,
                     )
-                    try:
-                        raw_text = await self._call_provider(
-                            provider=provider,
-                            model=replacement,
-                            api_key=api_key,
-                            system_prompt=system_prompt,
-                            user_prompt=user_prompt,
-                            temperature=temperature,
-                            max_tokens=effective_max_tokens,
-                            image=image,
-                            image_mime=image_mime,
-                            speed_mode=speed_mode,
-                        )
-                        elapsed_ms = int((time.perf_counter() - attempt_t0) * 1000)
-                        cleaned = self._clean_output(raw_text, answer_style)
-                        if cleaned is not None:
-                            return AnswerResult(
+                    elapsed_ms = int((time.perf_counter() - attempt_t0) * 1000)
+                    cleaned = self._clean_output(raw_text, answer_style)
+                    if cleaned is not None:
+                        return (
+                            "answered",
+                            AnswerResult(
                                 answered=True,
                                 answer=cleaned,
                                 provider=provider,
@@ -763,25 +914,18 @@ class AIEngine:
                                 latency_ms=elapsed_ms,
                                 used_fallback=idx > 0,
                                 language=detect_language(text),
-                            )
-                    except Exception as retry_exc:
-                        last_error = f"{provider}/{replacement}: {retry_exc}"
-                        logger.warning(
-                            "Replacement model attempt failed (%s/%s): %s",
-                            provider,
-                            replacement,
-                            retry_exc,
+                            ),
+                            None,
                         )
-
-        total_ms = int((time.perf_counter() - t0) * 1000)
-        return AnswerResult(
-            answered=False,
-            answer=None,
-            provider=primary_provider,
-            model=primary_model,
-            latency_ms=total_ms,
-            error=last_error,
-        )
+                except Exception as retry_exc:
+                    last_error = f"{provider}/{replacement}: {retry_exc}"
+                    logger.warning(
+                        "Replacement model attempt failed (%s/%s): %s",
+                        provider,
+                        replacement,
+                        retry_exc,
+                    )
+            return ("failed", None, last_error)
 
     async def test_connection(
         self, provider: str, model: str, api_key: str
