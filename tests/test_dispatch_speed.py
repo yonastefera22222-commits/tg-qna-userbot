@@ -175,9 +175,33 @@ async def test_normal_answer_logs_total_alongside_ai_latency(tmp_path) -> None:
         assert sent == ["Nairobi"]
         detail = str(mgr.recent_decisions[-1]["detail"])
         assert "end-to-end" in detail
+        # The breakdown must show where the non-provider time went: this
+        # event was fabricated 300ms in the past, so "pre" carries it.
+        assert "pre " in detail and "ai " in detail and "wait " in detail and "send " in detail
         assert logged[0]["latency_ms"] >= 300
     finally:
         await ai.close()
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_humans_filter_uses_cached_sender_without_fetch(tmp_path) -> None:
+    """The humans-only check needs only the bot flag, which even a cached
+    min User carries. Forcing Telethon's get_sender() fetch for it put a
+    full Telegram round trip ahead of every answer in that mode."""
+    from telethon.tl.types import User
+
+    db, _ai, mgr = await _manager(tmp_path)
+    try:
+        group = mgr._enabled_groups[CHAT_ID]
+        group.sender_filter = "humans"
+        event, _sent = _event("What is the capital of Kenya?")
+        event.sender = User(id=SENDER_ID, access_hash=123, first_name="Botty", bot=True)
+        event.get_sender = AsyncMock(side_effect=AssertionError("must not fetch"))
+        await mgr._on_new_message(event)
+        event.get_sender.assert_not_awaited()
+        assert mgr.recent_decisions[-1]["outcome"] == "skip:is_bot"
+    finally:
         await db.close()
 
 

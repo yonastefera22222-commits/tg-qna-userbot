@@ -96,6 +96,13 @@ class UserbotManager:
 
     ADMIN_CACHE_TTL = 600.0  # 10 minutes
     ADMIN_REFRESH_INTERVAL = 240.0  # refresh in the background every 4 minutes
+    #: How long a channel-mode burst may reuse one AI routing/keys read.
+    #: Channel posts arrive in simultaneous bursts; without this, every post
+    #: queues on the single SQLite connection for its own two reads before
+    #: it can call the provider, and the tail of the burst loses seconds.
+    #: The cost is bounded staleness (at most this long) for channel answers
+    #: only — ordinary groups always read fresh settings.
+    CHANNEL_AI_CACHE_TTL_SECONDS = 15.0
 
     def __init__(
         self,
@@ -139,6 +146,12 @@ class UserbotManager:
         self._channel_source_title: str | None = None
         self._channel_destination_resolved: bool = False
         self._channel_routes: dict[int, str] = {}
+        #: source chat id -> resolved InputPeer for the DM destination.
+        #: Sending to a username string can make Telethon resolve it again;
+        #: the peer resolved once here cannot.
+        self._channel_peers: dict[int, object] = {}
+        #: (expires_at, provider_keys, settings) shared by a channel burst.
+        self._ai_routing_cache: tuple[float, dict[str, str], dict[str, object]] | None = None
         self._channel_group: GroupConfig | None = None
         self._channel_mode_error: str | None = None
         # chat_id -> (fetched_at, admin_ids, verified). ``verified`` is False when
@@ -197,6 +210,7 @@ class UserbotManager:
 
     async def reload_cache(self) -> None:
         """Refresh active groups and global enabled toggle from SQLite into memory."""
+        self._ai_routing_cache = None
         self._global_enabled = bool(await self._db.get_setting("global_enabled", True))
         groups = await self._db.list_groups(only_enabled=True)
         self._enabled_groups = {g.chat_id: g for g in groups}
@@ -221,6 +235,26 @@ class UserbotManager:
             "error": self._channel_mode_error,
         }
 
+    def _fresh_channel_routing(self) -> tuple[dict[str, str], dict[str, object]] | None:
+        """The cached routing/keys for a channel burst, or None if stale/absent."""
+        cache = self._ai_routing_cache
+        if cache is None:
+            return None
+        expires_at, keys, settings = cache
+        if time.monotonic() >= expires_at:
+            self._ai_routing_cache = None
+            return None
+        return dict(keys), dict(settings)
+
+    def _store_channel_routing(
+        self, provider_keys: dict[str, str], settings: dict[str, object]
+    ) -> None:
+        self._ai_routing_cache = (
+            time.monotonic() + self.CHANNEL_AI_CACHE_TTL_SECONDS,
+            dict(provider_keys),
+            dict(settings),
+        )
+
     async def _reload_channel_mode(self) -> None:
         """Resolve the Channel Q&A source/destination from stored settings.
 
@@ -231,6 +265,7 @@ class UserbotManager:
         posting them somewhere unexpected) while the owner is looking elsewhere.
         """
         self._channel_routes = {}
+        self._channel_peers = {}
         self._channel_group = None
         self._channel_source_id = None
         self._channel_source_title = None
@@ -322,9 +357,14 @@ class UserbotManager:
             )
             self._channel_destination = destination
             self._channel_destination_resolved = True
+            try:
+                destination_peer: object = utils.get_input_peer(destination_entity)
+            except Exception:  # noqa: BLE001 - fall back to the entity itself
+                destination_peer = destination_entity
 
             if self._channel_mode_enabled:
                 self._channel_routes = {self._channel_source_id: destination}
+                self._channel_peers = {self._channel_source_id: destination_peer}
                 self._channel_group = GroupConfig(
                     chat_id=self._channel_source_id,
                     title=self._channel_source_title,
@@ -354,6 +394,7 @@ class UserbotManager:
                 )
         except Exception as exc:  # noqa: BLE001 - a bad route must never break reload
             self._channel_routes = {}
+            self._channel_peers = {}
             self._channel_group = None
             self._channel_destination_resolved = False
             self._channel_mode_error = (
@@ -1649,7 +1690,13 @@ class UserbotManager:
                 self._record(chat_id, event.sender_id, text, "skip:not_admin", detail)
                 return
         elif group.sender_filter == "humans":
-            sender = await event.get_sender()
+            # Prefer the sender Telethon already cached on the message: a
+            # min/partial User still carries the bot flag, and get_sender()
+            # would force an entity fetch (a Telegram round trip) just to
+            # re-read it. Only fetch when nothing usable is cached.
+            sender = getattr(event, "sender", None)
+            if not isinstance(sender, User):
+                sender = await event.get_sender()
             if isinstance(sender, User) and sender.bot:
                 self._record(chat_id, event.sender_id, text, "skip:is_bot")
                 return
@@ -1699,7 +1746,7 @@ class UserbotManager:
         # "what is the answer" reply under a card is judged as a photo
         # question exactly as before.
         replied = None
-        if not has_image and wants_inherited_image(clean_text):
+        if channel_destination is None and not has_image and wants_inherited_image(clean_text):
             replied = await self._replied_image_source(event, group)
             if replied is not None:
                 has_image = True
@@ -1763,21 +1810,32 @@ class UserbotManager:
                 )
 
         # Independent reads: run them together instead of serialising two
-        # SQLite round-trips ahead of every model call.
-        provider_keys, settings = await asyncio.gather(
-            self._db.get_all_provider_keys(),
-            self._db.get_settings(
-                (
-                    "primary_provider",
-                    "primary_model",
-                    "fallback_provider",
-                    "fallback_model",
-                    "ai_temperature",
-                    "ai_max_tokens",
-                    "ai_speed_mode",
-                )
-            ),
+        # SQLite round-trips ahead of every model call. Channel-mode bursts
+        # reuse one shared read (see CHANNEL_AI_CACHE_TTL_SECONDS) so
+        # simultaneous posts do not queue on the single SQLite connection
+        # ahead of their provider calls; ordinary groups always read fresh.
+        cached_routing = (
+            self._fresh_channel_routing() if channel_destination is not None else None
         )
+        if cached_routing is not None:
+            provider_keys, settings = cached_routing
+        else:
+            provider_keys, settings = await asyncio.gather(
+                self._db.get_all_provider_keys(),
+                self._db.get_settings(
+                    (
+                        "primary_provider",
+                        "primary_model",
+                        "fallback_provider",
+                        "fallback_model",
+                        "ai_temperature",
+                        "ai_max_tokens",
+                        "ai_speed_mode",
+                    )
+                ),
+            )
+            if channel_destination is not None:
+                self._store_channel_routing(provider_keys, settings)
         primary_provider = str(settings.get("primary_provider", "groq"))
         default_model = PROVIDERS.get(primary_provider, PROVIDERS["groq"]).default_model
         primary_model = str(settings.get("primary_model", default_model))
@@ -1802,6 +1860,7 @@ class UserbotManager:
                 )
                 return
 
+        ai_started_at = time.monotonic()
         result: AnswerResult = await self._ai.answer_question(
             text=clean_text,
             forex_group=group.forex_enabled,
@@ -1820,6 +1879,7 @@ class UserbotManager:
             image_mime=mime,
             speed_mode=speed_mode,
         )
+        ai_returned_at = time.monotonic()
 
         if result.error:
             logger.warning("AI error in group '%s': %s", group.title, result.error)
@@ -1846,12 +1906,14 @@ class UserbotManager:
         # Mark dedup & cooldown immediately before sending to prevent race conditions
         self._recent_msg_ids.append(dedup_key)
         self._last_reply_ts[int(chat_id)] = time.monotonic()
+        send_started_at = time.monotonic()
 
         try:
             if channel_destination is not None:
                 if self._client is None:
                     raise RuntimeError("userbot client is not connected")
-                await self._client.send_message(channel_destination, result.answer)
+                peer = self._channel_peers.get(int(chat_id), channel_destination)
+                await self._client.send_message(peer, result.answer)
             elif group.reply_to_message:
                 await event.reply(result.answer)
             else:
@@ -1939,10 +2001,22 @@ class UserbotManager:
         # call: the engine's number never saw queueing, downloads or sender
         # checks, which is why the dashboard's average speed used to
         # disagree with what the group actually experienced.
-        total_ms = int((time.monotonic() - received_at) * 1000)
+        posted_at = time.monotonic()
+        total_ms = int((posted_at - received_at) * 1000)
+        # Segment breakdown so the gap between the provider-only latency and
+        # the end-to-end total is diagnosable from the log line itself:
+        # pre = gates/settings reads before the AI call, ai = the whole
+        # engine call (local shortcuts/snapshot/prompt + provider attempts),
+        # wait = the intentional human-delay floor remainder, send = the
+        # Telegram post. They sum to the total (up to int rounding).
+        pre_ai_ms = max(0, int((ai_started_at - received_at) * 1000))
+        ai_call_ms = max(0, int((ai_returned_at - ai_started_at) * 1000))
+        wait_ms = max(0, int((send_started_at - ai_returned_at) * 1000))
+        send_ms = max(0, int((posted_at - send_started_at) * 1000))
         answer_detail = (
             f"{result.provider}/{result.model} in {result.latency_ms}ms"
-            f" ({total_ms}ms end-to-end)"
+            f" ({total_ms}ms end-to-end; pre {pre_ai_ms}ms, ai {ai_call_ms}ms, "
+            f"wait {wait_ms}ms, send {send_ms}ms)"
         )
         if channel_destination is not None:
             answer_detail += f" -> DM {channel_destination}"
