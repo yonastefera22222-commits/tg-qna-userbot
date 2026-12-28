@@ -49,7 +49,7 @@ def _channel(channel_id: int, title: str, username: str | None = None) -> Channe
 
 
 def _user(user_id: int = 777, username: str = "destuser") -> User:
-    return User(id=user_id, first_name="Dest", username=username, bot=False)
+    return User(id=user_id, access_hash=555, first_name="Dest", username=username, bot=False)
 
 
 # ---------------------------------------------------------------------------
@@ -157,12 +157,12 @@ class _FakeTelegramClient:
         self.sent.append((peer, text))
 
 
-def _event(text: str = "What is the capital of Kenya?", *, chat_id: int = SOURCE_ID):
+def _event(text: str = "What is the capital of Kenya?", *, chat_id: int = SOURCE_ID, msg_id: int = 101):
     event = MagicMock()
     event.out = False
     event.is_private = False
     event.chat_id = chat_id
-    event.id = 101
+    event.id = msg_id
     event.sender_id = SENDER_ID
     event.raw_text = text
     event.message = SimpleNamespace(photo=None, document=None, from_id=None)
@@ -231,7 +231,13 @@ async def test_channel_question_is_answered_by_dm_not_in_the_channel(tmp_path) -
         event = _event()
         await mgr._on_new_message(event)
 
-        assert client.sent == [("@destuser", "Nairobi")]
+        assert len(client.sent) == 1
+        sent_peer, sent_text = client.sent[0]
+        assert sent_text == "Nairobi"
+        # The DM goes to the peer resolved at route-install time (an
+        # InputPeerUser for user 777), not a username string Telethon would
+        # have to resolve again on the send path.
+        assert sent_peer == "@destuser" or getattr(sent_peer, "user_id", None) == 777
         assert event.sent == []
         event.reply.assert_not_awaited()
         event.respond.assert_not_awaited()
@@ -245,6 +251,65 @@ async def test_channel_question_is_answered_by_dm_not_in_the_channel(tmp_path) -
         assert status["enabled"] is True
         assert status["resolved"] is True
         assert status["source_id"] == SOURCE_ID
+    finally:
+        await engine.close()
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_channel_mode_does_not_fetch_a_replied_image(tmp_path) -> None:
+    """A broadcast post has no replied-to photo to inherit. The generic
+    path would spend a Telegram round trip on get_reply_message for an
+    image-ref phrasing; channel mode must not."""
+    db, engine, mgr, client, ai_calls = await _manager(tmp_path)
+    try:
+        event = _event("What is the answer in the image?")
+        event.get_reply_message = AsyncMock(
+            side_effect=AssertionError("channel posts must not fetch a reply")
+        )
+        await mgr._on_new_message(event)
+        event.get_reply_message.assert_not_awaited()
+        assert len(client.sent) == 1
+        assert len(ai_calls) == 1
+    finally:
+        await engine.close()
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_channel_burst_shares_one_routing_read(tmp_path) -> None:
+    """Simultaneous channel posts must not each queue on SQLite for the
+    routing/keys read before calling the provider: the first post reads,
+    the burst reuses that read."""
+    db, engine, mgr, client, ai_calls = await _manager(tmp_path)
+    try:
+        calls = {"keys": 0, "settings": 0}
+        orig_keys = db.get_all_provider_keys
+        orig_settings = db.get_settings
+
+        async def counting_keys():
+            calls["keys"] += 1
+            return await orig_keys()
+
+        async def counting_settings(keys):
+            calls["settings"] += 1
+            return await orig_settings(keys)
+
+        db.get_all_provider_keys = counting_keys  # type: ignore[assignment]
+        db.get_settings = counting_settings  # type: ignore[assignment]
+
+        await mgr._on_new_message(_event(msg_id=101))
+        # settings is read twice on a miss: once directly, once inside
+        # get_all_provider_keys. The burst assertion below is the point.
+        assert calls["keys"] == 1 and calls["settings"] >= 1
+
+        calls["keys"] = calls["settings"] = 0
+        await mgr._on_new_message(_event(msg_id=102))
+        await mgr._on_new_message(_event(msg_id=103))
+
+        assert calls == {"keys": 0, "settings": 0}, "burst posts reuse the shared read"
+        assert len(ai_calls) == 3
+        assert len(client.sent) == 3
     finally:
         await engine.close()
         await db.close()
