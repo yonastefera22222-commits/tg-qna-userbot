@@ -34,6 +34,7 @@ from telethon.tl.types import (
 from ..ai.engine import AIEngine, AnswerResult
 from ..ai.providers import DEFAULT_SPEED_MODE, PROVIDERS
 from ..ai.text_cleanup import prepare_incoming, wants_inherited_image
+from ..ai.vision import MAX_IMAGE_EDGE
 from ..storage.database import Database, GroupConfig
 from .channel_mode import normalize_channel_source, normalize_destination
 from .filters import describe_reason, should_evaluate_message
@@ -158,6 +159,11 @@ class UserbotManager:
         self._own_message_count = 0
         self._last_reply_ts: dict[int, float] = {}
         self._recent_msg_ids: deque[tuple[int, int]] = deque(maxlen=500)
+        # Messages currently being processed by spawned dispatch tasks (see
+        # _dispatch_message). Telethon awaits handlers inline, so without
+        # spawning, one slow answer queues every later update behind it.
+        self._inflight_tasks: set[asyncio.Task] = set()
+        self._inflight_msg_ids: set[tuple[int, int]] = set()
         self._recent_context: dict[int, deque[str]] = {}
         # Uploaded screenshots: chat_id -> (content hash, handle). The upload
         # is the slow part of the screenshot race, so the second ask in a group
@@ -412,7 +418,19 @@ class UserbotManager:
             logger.exception("Failed to start userbot from stored session: %s", exc)
             return False
 
+    async def _cancel_inflight(self) -> None:
+        """Cancel spawned message tasks so nothing posts after disconnect."""
+        if not self._inflight_tasks:
+            return
+        tasks = list(self._inflight_tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._inflight_tasks.clear()
+        self._inflight_msg_ids.clear()
+
     async def stop(self) -> None:
+        await self._cancel_inflight()
         await self._stop_admin_refresher()
         await self._login.close()
         await self._qr.close()
@@ -426,6 +444,7 @@ class UserbotManager:
 
     async def logout(self) -> None:
         """Log out and clear the stored session from SQLite."""
+        await self._cancel_inflight()
         await self._stop_admin_refresher()
         await self.cancel_pending_login()
         if self._client is not None:
@@ -772,7 +791,7 @@ class UserbotManager:
         await self._db.set_setting("tg_account_username", self._me_username)
 
         # Register the single unified NewMessage handler
-        client.add_event_handler(self._on_new_message, events.NewMessage(incoming=True))
+        client.add_event_handler(self._dispatch_message, events.NewMessage(incoming=True))
         await self.reload_cache()
         logger.info("Userbot attached and listening as %s (id=%s)", self.account_display, self._me_id)
 
@@ -1104,6 +1123,34 @@ class UserbotManager:
         """Download the photo for vision models, rejecting anything too large."""
         return await self._download_message_image(getattr(event, "message", None), event)
 
+    @staticmethod
+    def _download_thumb(message: object) -> object | None:
+        """The smallest Telegram photo size that still reads at vision size.
+
+        Photos arrive at device resolution, but the vision prep shrinks to
+        MAX_IMAGE_EDGE anyway — downloading the original only moves extra
+        bytes over the wire before discarding them. Telethon accepts a
+        PhotoSize object directly as ``thumb``. Returns None (Telethon's
+        largest, the old behaviour) when no size meets the cap: small
+        photos are already cheap to fetch.
+        """
+        photo = getattr(message, "photo", None)
+        photo = getattr(photo, "photo", photo)  # unwrap MessageMediaPhoto
+        sizes = getattr(photo, "sizes", None) or []
+        best: object | None = None
+        best_edge = 0
+        for size in sizes:
+            try:
+                edge = max(
+                    int(getattr(size, "w", 0) or 0),
+                    int(getattr(size, "h", 0) or 0),
+                )
+            except (TypeError, ValueError):
+                continue
+            if edge >= MAX_IMAGE_EDGE and (best is None or edge < best_edge):
+                best, best_edge = size, edge
+        return best
+
     async def _download_message_image(
         self, message: object, source: object
     ) -> tuple[bytes | None, str]:
@@ -1119,12 +1166,24 @@ class UserbotManager:
             getattr(document, "mime_type", "") or ""
         ).startswith("image/"):
             mime = str(document.mime_type)
+        thumb = self._download_thumb(message)
         try:
             size = getattr(getattr(message, "file", None), "size", None)
-            if size and size > self.MAX_IMAGE_BYTES:
+            # The size cap is judged on what we will actually download: a
+            # full-size original over the cap may still shrink to a legible
+            # thumbnail under it. The post-download check below still applies.
+            if thumb is None and size and size > self.MAX_IMAGE_BYTES:
                 logger.info("Skipping photo: %d bytes exceeds the size cap", size)
                 return None, mime
-            data = await source.download_media(file=bytes)
+            if thumb is None:
+                data = await source.download_media(file=bytes)
+            else:
+                try:
+                    data = await source.download_media(file=bytes, thumb=thumb)
+                except TypeError:
+                    # A wrapper without thumb support: fall back to the
+                    # largest size rather than losing the photo.
+                    data = await source.download_media(file=bytes)
             if not data:
                 return None, mime
             payload = bytes(data)
@@ -1170,6 +1229,7 @@ class UserbotManager:
         chat_id: int,
         text: str,
         dedup_key: tuple[int, int],
+        received_at: float | None = None,
     ) -> None:
         """Post "." - the full stop - the instant the signal is recognised.
 
@@ -1181,6 +1241,7 @@ class UserbotManager:
         Kept separate from the AI path so the hot path is a dict lookup, a
         regex and one Telethon send - the same shape as the local math solver.
         """
+        started_at = received_at if received_at is not None else time.monotonic()
         if group.reply_to_message:
             send = event.reply
         else:
@@ -1204,12 +1265,13 @@ class UserbotManager:
             return
 
         self._answered_count += 1
+        total_ms = int((time.monotonic() - started_at) * 1000)
         self._record(
             chat_id,
             event.sender_id,
             text,
             "answered",
-            "first_comment (local, no AI)",
+            f"first_comment (local, no AI) in {total_ms}ms",
         )
         await self._db.log_answer(
             chat_id=int(chat_id),
@@ -1218,7 +1280,7 @@ class UserbotManager:
             answer_text=answer,
             provider="local",
             model="first-comment",
-            latency_ms=0,
+            latency_ms=total_ms,
         )
 
     async def _answer_screenshot_request(
@@ -1228,6 +1290,7 @@ class UserbotManager:
         chat_id: int,
         text: str,
         dedup_key: tuple[int, int],
+        received_at: float | None = None,
     ) -> None:
         """Post this group's stored screenshot. No model, no download, no API.
 
@@ -1240,6 +1303,7 @@ class UserbotManager:
         out a five-second human delay would arrive after the conversation had
         already moved on.
         """
+        started_at = received_at if received_at is not None else time.monotonic()
         stored = await self._db.get_screenshot(int(chat_id))
         if stored is None:
             # Enabled but never given a picture: say so to the owner, stay silent
@@ -1288,12 +1352,13 @@ class UserbotManager:
             return
 
         self._answered_count += 1
+        total_ms = int((time.monotonic() - started_at) * 1000)
         self._record(
             chat_id,
             event.sender_id,
             text,
             "answered",
-            "screenshot (local, no AI)",
+            f"screenshot (local, no AI) in {total_ms}ms",
         )
         await self._db.log_answer(
             chat_id=int(chat_id),
@@ -1302,7 +1367,7 @@ class UserbotManager:
             answer_text=f"[screenshot {len(image)} bytes]",
             provider="local",
             model="screenshot",
-            latency_ms=0,
+            latency_ms=total_ms,
         )
 
     async def _send_screenshot(
@@ -1421,12 +1486,63 @@ class UserbotManager:
                 "chat with 📋 <b>Paste the code</b>."
             )
 
-    async def _on_new_message(self, event: events.NewMessage.Event) -> None:
+    async def _dispatch_message(self, event: events.NewMessage.Event) -> None:
+        """Telethon entry point: hand off to a task and return immediately.
+
+        Telethon awaits its handlers inline, so a handler that downloads a
+        photo and then waits seconds on a model makes every later update —
+        in every chat — wait behind it. That queueing is invisible to the
+        AI latency logs (they time only the model call) and is exactly how
+        a "first comment" race could lose to a bot whose model was no
+        faster: its trigger sat in Telethon's update queue behind someone
+        else's slow answer. Spawning per message removes the queue; each
+        message now costs only its own path. The worker body is unchanged,
+        including its arrival timestamp for the human-delay floor and the
+        end-to-end latency reporting.
+
+        In-flight dedup lives here because the worker's own seen-message
+        check runs later (and only marks answered messages): a redelivered
+        update arriving while its first copy is still processing must not
+        spawn a second answer.
+        """
+        received_at = time.monotonic()
+        dedup_key: tuple[int, int] | None = None
+        chat_id = getattr(event, "chat_id", None)
+        msg_id = getattr(event, "id", None)
+        if chat_id is not None and msg_id is not None:
+            dedup_key = (int(chat_id), int(msg_id))
+            if dedup_key in self._inflight_msg_ids:
+                return
+            self._inflight_msg_ids.add(dedup_key)
+        task = asyncio.create_task(self._on_new_message(event, received_at=received_at))
+        self._inflight_tasks.add(task)
+
+        def _done(done: asyncio.Task, key: tuple[int, int] | None = dedup_key) -> None:
+            self._inflight_tasks.discard(done)
+            if key is not None:
+                self._inflight_msg_ids.discard(key)
+            if not done.cancelled():
+                exc = done.exception()
+                if exc is not None:
+                    logger.error(
+                        "Message handler failed: %s",
+                        exc,
+                        exc_info=(type(exc), exc, exc.__traceback__),
+                    )
+
+        task.add_done_callback(_done)
+
+    async def _on_new_message(
+        self, event: events.NewMessage.Event, received_at: float | None = None
+    ) -> None:
         # Taken before any work at all: the human delay is measured from the
         # moment the message reached us, so a slow path cannot spend the delay
         # twice. This is why a fast path and a 4-second image path now post on
-        # the same clock instead of 1.5 s and 5.5 s respectively.
-        received_at = time.monotonic()
+        # the same clock instead of 1.5 s and 5.5 s respectively. Dispatch
+        # timestamps arrival before spawning this worker; direct callers
+        # (tests) fall back to entry time here.
+        if received_at is None:
+            received_at = time.monotonic()
 
         # Telegram's verified service chat, relayed into the setup chat.
         #
@@ -1551,7 +1667,9 @@ class UserbotManager:
             and not has_image
             and is_first_comment(clean_text, custom=group.first_comment_trigger_list())
         ):
-            await self._answer_first_comment(event, group, chat_id, text, dedup_key)
+            await self._answer_first_comment(
+                event, group, chat_id, text, dedup_key, received_at=received_at
+            )
             return
 
         # "Screenshot first" race. Deliberately after the first-comment check:
@@ -1566,7 +1684,9 @@ class UserbotManager:
             and not has_image
             and is_screenshot_request(clean_text, custom=group.screenshot_trigger_list())
         ):
-            await self._answer_screenshot_request(event, group, chat_id, text, dedup_key)
+            await self._answer_screenshot_request(
+                event, group, chat_id, text, dedup_key, received_at=received_at
+            )
             return
 
         # A picture can be one that was posted earlier, and resolving that
@@ -1801,7 +1921,15 @@ class UserbotManager:
             return
 
         self._answered_count += 1
-        answer_detail = f"{result.provider}/{result.model} in {result.latency_ms}ms"
+        # Report the end-to-end time (arrival -> posted), not just the model
+        # call: the engine's number never saw queueing, downloads or sender
+        # checks, which is why the dashboard's average speed used to
+        # disagree with what the group actually experienced.
+        total_ms = int((time.monotonic() - received_at) * 1000)
+        answer_detail = (
+            f"{result.provider}/{result.model} in {result.latency_ms}ms"
+            f" ({total_ms}ms end-to-end)"
+        )
         if channel_destination is not None:
             answer_detail += f" -> DM {channel_destination}"
         self._record(
@@ -1820,7 +1948,7 @@ class UserbotManager:
             answer_text=result.answer,
             provider=result.provider,
             model=result.model,
-            latency_ms=result.latency_ms,
+            latency_ms=total_ms,
         )
 
         # Optional live owner notification in dashboard chat
@@ -1833,5 +1961,5 @@ class UserbotManager:
                 f"⚡ <b>Answered in {safe_title}</b>\n"
                 f"❓ <i>{q_preview}</i>\n"
                 f"💬 <code>{safe_ans}</code>\n"
-                f"🤖 {html.escape(result.provider)}{fb_tag} · {result.latency_ms}ms"
+                f"🤖 {html.escape(result.provider)}{fb_tag} · {result.latency_ms}ms AI · {total_ms}ms total"
             )
