@@ -11,19 +11,25 @@ to a reverse-image provider and return structured leads. It deliberately knows
 nothing about Telegram, groups, or prompts. The engine decides whether a lead
 is strong enough to answer, and refuses weak or non-footballer matches.
 
-Providers are tried free-first, because the official keyed APIs both want a
-billing account:
+Providers are tried fastest-free-first, because every keyed route either
+wants a billing account or meters a small free quota:
 
+* Google Lens direct upload (keyless, best effort) - the same Lens upload the
+  web page performs, parsed from the results page it redirects to. No
+  middleman hop and no quota, so when it answers it is the fastest route;
+  from a hosted bot its datacenter address is the one most often captcha'd,
+  which is why the attempt is time-boxed.
 * SerpApi Google Lens (optional key; the free plan includes 250 searches a
   month) - the file is uploaded to SerpApi and Lens results come back as
-  structured JSON. This is the reliable free route from a hosted bot, whose
-  datacenter address the keyless endpoints often captcha.
-* Google Lens direct upload (keyless, best effort) - the same Lens upload the
-  web page performs, parsed from the results page it redirects to.
+  structured JSON. Slower, but their proxies get past the blocks that stop
+  the direct upload, so this is the reliable Lens route.
+* Google Cloud Vision Web Detection (optional key) - the official API; the
+  first 1,000 units a month are free, then $3.50 per 1,000.
 * Yandex Images CBIR upload (keyless, best effort) - upload, then read the
   hosting-site cards from the results page.
-* Google Cloud Vision Web Detection and Bing Visual Search (optional keys,
-  paid) - kept as last-resort fallbacks for owners who already have them.
+
+Bing Visual Search used to be a fallback here; Microsoft retired its Bing
+Search APIs in August 2025, so that route and its provider entry are gone.
 
 With no route answering, the engine's specialist vision prompt can still
 identify a footballer from kit, number, physique, tattoos, boots, and pose,
@@ -50,13 +56,11 @@ import httpx
 logger = logging.getLogger(__name__)
 
 GOOGLE_VISION_URL = "https://vision.googleapis.com/v1/images:annotate"
-BING_VISUAL_SEARCH_URL = "https://api.bing.microsoft.com/v7.0/images/visualsearch"
 SERPAPI_IMAGE_URL = "https://serpapi.com/image"
 SERPAPI_SEARCH_URL = "https://serpapi.com/search.json"
 GOOGLE_LENS_UPLOAD_URL = "https://lens.google.com/upload"
 YANDEX_IMAGES_SEARCH_URL = "https://yandex.com.tr/images/search"
 GOOGLE_VISION_MODEL = "web-detection"
-BING_VISUAL_MODEL = "visualsearch"
 SERPAPI_MODEL = "google-lens"
 GOOGLE_LENS_MODEL = "google-lens"
 YANDEX_MODEL = "cbir"
@@ -389,72 +393,6 @@ def _parse_google_vision(body: dict) -> ReverseImageResult:
     )
 
 
-def _parse_bing_visual(body: dict) -> ReverseImageResult:
-    hits: list[ReverseImageHit] = []
-    labels: list[str] = []
-    pages: list[str] = []
-
-    tags = body.get("tags") if isinstance(body, dict) else None
-    for tag in tags or []:
-        if not isinstance(tag, dict):
-            continue
-        for action in tag.get("actions") or []:
-            if not isinstance(action, dict):
-                continue
-            action_type = str(action.get("actionType") or "")
-            data = action.get("data") if isinstance(action.get("data"), dict) else {}
-
-            if action_type == "Entity":
-                name = _clean_name(
-                    data.get("name") or action.get("displayName") or tag.get("displayName")
-                )
-                evidence = _clean_text(data.get("description") or name)
-                if name:
-                    hits.append(ReverseImageHit(name, "entity", evidence=evidence))
-                continue
-
-            if action_type == "BestRepresentativeQuery":
-                query = _clean_text(action.get("displayName"))
-                if query:
-                    labels.append(query)
-                    for candidate in _proper_name_candidates(query):
-                        hits.append(ReverseImageHit(candidate, "best_query", evidence=query))
-                continue
-
-            values = data.get("value") if isinstance(data.get("value"), list) else []
-            if action_type in ("PagesIncluding", "VisualSearch"):
-                source = "page_title" if action_type == "PagesIncluding" else "similar_name"
-                for item in values[:10]:
-                    if not isinstance(item, dict):
-                        continue
-                    title = _clean_text(item.get("name"))
-                    url = _clean_text(item.get("hostPageUrl") or item.get("contentUrl"))
-                    evidence = " ".join(part for part in (title, url) if part)
-                    if evidence:
-                        pages.append(evidence)
-                    for candidate in _proper_name_candidates(title):
-                        hits.append(ReverseImageHit(candidate, source, evidence=evidence))
-            elif action_type in ("RelatedSearches", "DocumentLevelSuggestions"):
-                for item in values[:10]:
-                    if not isinstance(item, dict):
-                        continue
-                    query = _clean_text(item.get("displayText") or item.get("text"))
-                    if query:
-                        labels.append(query)
-                        for candidate in _proper_name_candidates(query):
-                            hits.append(
-                                ReverseImageHit(candidate, "related_search", evidence=query)
-                            )
-
-    return ReverseImageResult(
-        provider="bing_visual",
-        model=BING_VISUAL_MODEL,
-        hits=tuple(hits[:60]),
-        labels=tuple(dict.fromkeys(labels))[:10],
-        pages=tuple(dict.fromkeys(pages))[:20],
-    )
-
-
 async def _google_vision_search(
     image: bytes,
     api_key: str,
@@ -494,42 +432,6 @@ async def _google_vision_search(
         logger.warning("Google Cloud Vision reverse search error: %s", _response_error(resp)[:200])
         return None
     return _parse_google_vision(body if isinstance(body, dict) else {})
-
-
-async def _bing_visual_search(
-    image: bytes,
-    mime: str,
-    api_key: str,
-    *,
-    client: httpx.AsyncClient,
-    timeout: float,
-) -> ReverseImageResult | None:
-    filename = "player.png" if (mime or "").lower().endswith("png") else "player.jpg"
-    files = {"image": (filename, image, mime or "image/jpeg")}
-    data = {
-        "knowledgeRequest": json.dumps(
-            {"imageInfo": {}, "knowledgeRequest": {"enableEntityData": True}}
-        )
-    }
-    headers = {"Ocp-Apim-Subscription-Key": api_key}
-    try:
-        resp = await client.post(
-            BING_VISUAL_SEARCH_URL, files=files, data=data, headers=headers, timeout=timeout
-        )
-    except Exception as exc:  # noqa: BLE001 - a failed lead must not break an answer
-        logger.warning("Bing Visual Search failed (%s)", type(exc).__name__)
-        return None
-    if resp.status_code != 200:
-        logger.warning(
-            "Bing Visual Search HTTP %s: %s", resp.status_code, _response_error(resp)[:200]
-        )
-        return None
-    try:
-        body = resp.json()
-    except Exception:  # noqa: BLE001 - a non-JSON body carries no usable lead
-        logger.warning("Bing Visual Search returned a non-JSON body")
-        return None
-    return _parse_bing_visual(body if isinstance(body, dict) else {})
 
 
 def _safe_get(value: Any, path: list[int]) -> Any:
@@ -852,11 +754,22 @@ def _parse_serpapi_lens(body: dict) -> ReverseImageResult:
         evidence = " ".join(part for part in (title, link, snippet) if part)
         if evidence:
             pages.append(evidence)
+        # One hit per name per item: the cleaned title and the extracted
+        # proper-name candidate are usually the same name, and counting both
+        # let a single page saturate a source cap on its own.
+        seen_in_item: set[tuple[str, str]] = set()
+
+        def add_hit(name: str, hit_source: str) -> None:
+            key = (normalise_person_name(name), hit_source)
+            if key[0] and key not in seen_in_item:
+                seen_in_item.add(key)
+                hits.append(ReverseImageHit(name, hit_source, evidence=evidence))
+
         clean = _clean_name(title)
         if clean and is_plausible_player_name(clean):
-            hits.append(ReverseImageHit(clean, source, evidence=evidence))
+            add_hit(clean, source)
         for candidate in _proper_name_candidates(title):
-            hits.append(ReverseImageHit(candidate, source, evidence=evidence))
+            add_hit(candidate, source)
         query = _clean_text(item.get("query"))
         if query:
             labels.append(query)
@@ -899,10 +812,13 @@ async def _serpapi_lens_search(
     client: httpx.AsyncClient,
     timeout: float,
 ) -> ReverseImageResult | None:
-    """SerpApi Google Lens: free Image API upload, then one Lens search.
+    """SerpApi Google Lens: free Image API upload, then Lens searches.
 
-    The upload itself is not metered; the search costs one credit on the
-    free plan (250/month). ``type=all`` keeps it to a single search.
+    The upload itself is not metered; each search costs one credit on the
+    free plan (250/month). A weak ``type=all`` answer (no exact-match flag
+    and no related-search query) earns one ``type=exact_matches`` search -
+    the pages carrying this very image - and the two are merged. Strong
+    answers stay at one credit.
     """
     prepared = _serpapi_image_bytes(image, mime)
     if prepared is None:
@@ -914,7 +830,7 @@ async def _serpapi_lens_search(
             SERPAPI_IMAGE_URL,
             files={"image": (filename, data_bytes, data_mime)},
             data={"api_key": api_key},
-            timeout=max(timeout, 20.0),
+            timeout=max(timeout, 15.0),
         )
         if upload.status_code != 200:
             logger.warning(
@@ -930,37 +846,69 @@ async def _serpapi_lens_search(
         if not isinstance(image_id, str) or not image_id:
             return None
 
-        resp = await client.get(
-            SERPAPI_SEARCH_URL,
-            params={
-                "engine": "google_lens",
-                "api_key": api_key,
-                "image_id": image_id,
-                "type": "all",
-                "hl": "en",
-            },
-            # A Lens scrape routinely takes longer than a chat call; a 25s
-            # ceiling turned slow-but-successful searches into silent misses.
-            timeout=max(timeout, 45.0),
-        )
+        async def run_search(search_type: str) -> ReverseImageResult | None:
+            resp = await client.get(
+                SERPAPI_SEARCH_URL,
+                params={
+                    "engine": "google_lens",
+                    "api_key": api_key,
+                    "image_id": image_id,
+                    "type": search_type,
+                    "hl": "en",
+                },
+                # A Lens scrape routinely takes longer than a chat call.
+                timeout=max(timeout, 30.0),
+            )
+            if resp.status_code != 200:
+                logger.warning(
+                    "SerpApi Google Lens (%s) HTTP %s: %s",
+                    search_type,
+                    resp.status_code,
+                    _response_error(resp)[:200],
+                )
+                return None
+            try:
+                body = resp.json()
+            except Exception:  # noqa: BLE001 - a non-JSON body carries no usable lead
+                return None
+            if isinstance(body, dict) and body.get("error"):
+                logger.warning(
+                    "SerpApi Google Lens (%s) error: %s",
+                    search_type,
+                    _response_error(resp)[:200],
+                )
+                return None
+            return _parse_serpapi_lens(body if isinstance(body, dict) else {})
+
+        result = await run_search("all")
+        if result is None:
+            return None
+        weak = not any(hit.source in ("entity", "best_query") for hit in result.hits)
+        if weak:
+            try:
+                exact = await run_search("exact_matches")
+            except Exception:  # noqa: BLE001 - the first answer still stands
+                exact = None
+            if exact is not None:
+                seen = {(normalise_person_name(h.name), h.source) for h in result.hits}
+                merged_hits = tuple(result.hits) + tuple(
+                    h
+                    for h in exact.hits
+                    if (normalise_person_name(h.name), h.source) not in seen
+                )
+                result = ReverseImageResult(
+                    provider=result.provider,
+                    model=result.model,
+                    hits=merged_hits[:60],
+                    labels=tuple(dict.fromkeys((*result.labels, *exact.labels)))[:10],
+                    pages=tuple(dict.fromkeys((*result.pages, *exact.pages)))[:20],
+                )
+        return result
     except Exception as exc:  # noqa: BLE001 - a failed lead must not break an answer
         # The key rides in the query string, so sanitise before logging.
         detail = str(exc).replace(api_key, "***")[:200] if api_key else ""
         logger.warning("SerpApi Google Lens failed (%s): %s", type(exc).__name__, detail)
         return None
-    if resp.status_code != 200:
-        logger.warning(
-            "SerpApi Google Lens HTTP %s: %s", resp.status_code, _response_error(resp)[:200]
-        )
-        return None
-    try:
-        body = resp.json()
-    except Exception:  # noqa: BLE001 - a non-JSON body carries no usable lead
-        return None
-    if isinstance(body, dict) and body.get("error"):
-        logger.warning("SerpApi Google Lens error: %s", _response_error(resp)[:200])
-        return None
-    return _parse_serpapi_lens(body if isinstance(body, dict) else {})
 
 
 async def reverse_image_search(
@@ -971,15 +919,20 @@ async def reverse_image_search(
     client: httpx.AsyncClient | None = None,
     timeout: float = 12.0,
 ) -> ReverseImageResult | None:
-    """Search the web for this photo, trying the free routes first.
+    """Search the web for this photo, fastest free route first.
 
-    Never raises. Order: SerpApi Google Lens when its (free-tier) key is
-    saved, the keyless Google Lens and Yandex uploads, then the paid Google
-    Cloud Vision / Bing Visual Search keys if the owner saved those. A route
-    returning no usable lead falls through to the next; the first result with
-    hits wins, and if none has hits the first result itself is returned so
-    labels/pages still reach the vision check. The caller falls back to the
-    ordinary vision path exactly as before when this returns ``None``.
+    Never raises. Order: the keyless Google Lens direct upload (the same
+    Lens results SerpApi scrapes, but without the middleman hop or its
+    250/month quota), SerpApi Google Lens when its key is saved (their
+    proxies get past blocks that stop the direct upload, at the cost of
+    speed), Google Cloud Vision Web Detection when its key is saved (the
+    official API; first 1,000/month free), then the keyless Yandex upload.
+    Bing Visual Search is not tried: Microsoft retired that API in
+    August 2025. A route returning no usable lead falls through to the
+    next; the first result with hits wins, and if none has hits the first
+    result itself is returned so labels/pages still reach the vision
+    check. The caller falls back to the ordinary vision path exactly as
+    before when this returns ``None``.
     """
     if not image:
         return None
@@ -998,6 +951,20 @@ async def reverse_image_search(
         return None
 
     try:
+        # Direct Lens first: it is the same search SerpApi sells, minus the
+        # upload-to-them-then-wait hop and the monthly quota, so a photo it
+        # can answer is answered in the time of two requests. It runs from a
+        # hosted bot, though, so its address is the one most likely to be
+        # captcha'd; keep the attempt time-boxed and let a block fall
+        # through quickly to SerpApi instead of stalling the answer. An
+        # empty direct result does not prove Lens itself has nothing - a
+        # blocked upload parses to the same emptiness - so SerpApi still
+        # runs after it.
+        free_timeout = min(timeout, 8.0)
+        hit = await attempt(_google_lens_search(image, mime, client=http, timeout=free_timeout))
+        if hit is not None:
+            return hit
+
         serpapi_key = provider_keys.get("serpapi_lens")
         if serpapi_key:
             hit = await attempt(
@@ -1005,18 +972,6 @@ async def reverse_image_search(
             )
             if hit is not None:
                 return hit
-
-        # The keyless uploads run from a hosted bot, so their addresses are
-        # the ones most likely to be captcha'd; keep each attempt time-boxed
-        # and let a block fall through instead of stalling the answer.
-        free_timeout = min(timeout, 10.0)
-        hit = await attempt(_google_lens_search(image, mime, client=http, timeout=free_timeout))
-        if hit is not None:
-            return hit
-
-        hit = await attempt(_yandex_search(image, mime, client=http, timeout=free_timeout))
-        if hit is not None:
-            return hit
 
         google_key = provider_keys.get("google_vision")
         if google_key:
@@ -1026,13 +981,9 @@ async def reverse_image_search(
             if hit is not None:
                 return hit
 
-        bing_key = provider_keys.get("bing_visual")
-        if bing_key:
-            hit = await attempt(
-                _bing_visual_search(image, mime, bing_key, client=http, timeout=timeout)
-            )
-            if hit is not None:
-                return hit
+        hit = await attempt(_yandex_search(image, mime, client=http, timeout=free_timeout))
+        if hit is not None:
+            return hit
 
         return first_result
     finally:
@@ -1060,7 +1011,7 @@ async def probe_reverse_image(
     timeout: float = 10.0,
 ) -> tuple[bool, str]:
     """Prove a reverse-search key with the request it will actually serve."""
-    if provider not in ("google_vision", "bing_visual", "serpapi_lens"):
+    if provider not in ("google_vision", "serpapi_lens"):
         return False, f"Unknown reverse-image provider: {provider}"
     if not api_key:
         return False, "No API key supplied."
@@ -1082,12 +1033,6 @@ async def probe_reverse_image(
             )
             detail_ok = "Key accepted - SerpApi Google Lens responded."
             detail_bad = "SerpApi rejected the key, or the free searches are used up."
-        else:
-            result = await _bing_visual_search(
-                image, "image/png", api_key, client=http, timeout=timeout
-            )
-            detail_ok = "Key accepted - Bing Visual Search responded."
-            detail_bad = "Bing Visual Search rejected the subscription key."
     finally:
         if own_client:
             await http.aclose()
