@@ -6,6 +6,7 @@ import asyncio
 import logging
 import sys
 
+from . import __version__
 from .ai.engine import AIEngine
 from .ai.providers import PROVIDERS
 from .ai.week_cache import WeekCacheWarmer
@@ -155,6 +156,12 @@ def _build_cipher(env: EnvConfig) -> SecretCipher:
 async def async_main() -> None:
     env = load_env_config()
     _setup_logging(env.log_level)
+    logger.info(
+        "tg-qna-userbot v%s starting; censored-player reverse-image routes: "
+        "google-lens-direct, serpapi-lens (key), google-vision (key), "
+        "tineye-web, baidu-graph, bing-web, yandex",
+        __version__,
+    )
 
     cipher = _build_cipher(env)
     db = Database(env.db_path, cipher)
