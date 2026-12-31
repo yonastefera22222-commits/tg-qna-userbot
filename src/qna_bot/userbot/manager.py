@@ -383,6 +383,7 @@ class UserbotManager:
                     reply_to_message=True,
                     context_messages=0,
                     vision_enabled=True,
+                    identify_censored_players_enabled=True,
                     forex_enabled=False,
                     forex_live_data=True,
                 )
@@ -1872,6 +1873,9 @@ class UserbotManager:
             fallback_provider=str(fallback_provider) if fallback_provider else None,
             fallback_model=str(fallback_model) if fallback_model else None,
             local_math_enabled=group.local_math_enabled,
+            player_identification_enabled=bool(
+                getattr(group, "identify_censored_players_enabled", False)
+            ),
             context_lines=context_lines,
             temperature=temperature,
             max_tokens=max_tokens,

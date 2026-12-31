@@ -9,7 +9,7 @@ import io
 import logging
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import httpx
 
@@ -34,6 +34,13 @@ from .providers import (
     retired_model_replacement,
     vision_model_for,
 )
+from .reverse_image import (
+    ReverseImageResult,
+    is_plausible_player_name,
+    normalise_person_name,
+    probe_reverse_image,
+    reverse_image_search,
+)
 from .text_cleanup import (
     collapse_emoji_runs,
     is_photo_caption_stub,
@@ -54,6 +61,51 @@ _MINIMAL_PNG = base64.b64decode(
 logger = logging.getLogger(__name__)
 
 SKIP_TOKEN = "SKIP"
+
+#: Captions that ask for the person in a photo, narrowed to football contexts
+#: so an ordinary "who wrote X?" trivia question with a decorative picture does
+#: not spend a reverse-search call. Amharic equivalents are included because a
+#: bare "ማን" ("who") over a photo is the same host gesture.
+_PLAYER_ID_REQUEST_RE = re.compile(
+    r"\b(?:who\s+(?:is|was)\s+(?:this|that|the\s+(?:player|footballer|person|man|guy))|"
+    r"identify|recognise|recognize|player|footballer|soccer\s+player|football\s+player|"
+    r"goalkeeper|striker|midfielder|defender|winger|full-?back)\b|"
+    r"\bname\s+(?:this|the\s+(?:player|footballer|person|man|guy)|him|her)\b|"
+    r"\bguess\s+(?:this|the\s+(?:player|footballer|person)|who)\b|"
+    r"ማን|ስሙ",
+    re.IGNORECASE,
+)
+_PLAYER_ID_CENSOR_RE = re.compile(
+    r"\b(?:censor(?:ed|ing)?|obscured|hidden\s+face|face\s+hidden|blurred\s+face|"
+    r"blacked[-\s]*out|face\s+covered)\b",
+    re.IGNORECASE,
+)
+_PLAYER_CONTEXT_RE = re.compile(
+    r"\b(?:football|soccer|premier\s+league|champions\s+league|europa\s+league|world\s+cup|"
+    r"goalkeeper|striker|midfielder|defender|winger|full-?back|captain|club|stadium)\b|"
+    r"\b(?:arsenal|liverpool|chelsea|manchester|barcelona|madrid|juventus|bayern|dortmund|"
+    r"paris\s+saint[-\s]germain)\b",
+    re.IGNORECASE,
+)
+
+#: The specialist prompt for a censored footballer photo. It is deliberately
+#: not the general answer prompt: the general rules say not to guess identities
+#: from hidden faces, which is exactly the refusal this feature exists to
+#: avoid - but only for well-known professional footballers, and only from
+#: non-face evidence plus reverse-image leads.
+_PLAYER_ID_SYSTEM_PROMPT = (
+    "Identify only a well-known professional association football player in the "
+    "attached photo. The player's face may be deliberately obscured with "
+    "scribbles, blur, a crop, or black marks; do not refuse merely because the "
+    "face is hidden. Use visible non-face evidence only: kit colours and crest, "
+    "shirt number, body build, hairstyle, tattoos, boots, pose, stadium and "
+    "match context, plus any reverse-image candidates supplied in the user "
+    "prompt. Return exactly one bare player name and nothing else if confident. "
+    "Return SKIP if the person is not clearly a professional footballer, if "
+    "several people could match, if the evidence is weak, or if the person "
+    "might be a private individual. Never identify general celebrities or "
+    "private people. Do not explain."
+)
 
 #: Reasoning models bill their "thinking" against the completion budget. A
 #: giveaway answer is capped at 48 tokens, which leaves nothing for the model to
@@ -319,6 +371,16 @@ class AnswerResult:
     language: str = "en"
 
 
+@dataclass
+class _PlayerCandidate:
+    """One reverse-search name lead, scored across every source that named it."""
+
+    name: str
+    score: float = 0.0
+    sources: set[str] = field(default_factory=set)
+    priority: int = 99
+
+
 class AIEngine:
     """Manages persistent HTTP/2 clients and fast single-shot Q&A across Groq, Gemini, OpenRouter."""
 
@@ -344,6 +406,11 @@ class AIEngine:
         #: What each recently-seen picture said. A reposted giveaway card reads
         #: the same way every time, so the second sight of it is free.
         self._transcripts = TranscriptCache()
+        #: Positive censored-player identifications by prepared-image key. A
+        #: reverse search is the most expensive call the bot makes, so the
+        #: same reposted photo must not buy it twice. Negative results are
+        #: deliberately not cached: a miss may be a bad lead, not a verdict.
+        self._player_names: dict[str, tuple[str, str, str]] = {}
 
     def attach_market_cache(self, db: object) -> None:
         """Give the feed the database its week extremes are precomputed into.
@@ -434,6 +501,7 @@ class AIEngine:
         fallback_provider: str | None = None,
         fallback_model: str | None = None,
         local_math_enabled: bool = True,
+        player_identification_enabled: bool = False,
         context_lines: list[str] | None = None,
         temperature: float = 0.1,
         max_tokens: int = 120,
@@ -463,6 +531,7 @@ class AIEngine:
         )
 
         asked = (text or "").strip()
+        caption_text = asked
         # Prepare the picture once, here, rather than at each of the several
         # places it could be sent. A capture is shrunk to a legible size before
         # anything encodes it, and every later call reuses those bytes - so the
@@ -601,6 +670,30 @@ class AIEngine:
                         latency_ms=elapsed_ms,
                         language=detect_language(asked),
                     )
+
+        # 1d. A censored footballer photo ("who is this player?" or a photo-only
+        #     post in a group that enabled player identification). This runs
+        #     after transcription and the local shortcuts above, so a chart
+        #     poster whose printed question was read out is never hijacked by
+        #     the player path, and arithmetic keeps its instant answer. A miss
+        #     here is not a SKIP: it falls through to the ordinary vision
+        #     answer below, exactly as before the feature existed.
+        if (
+            player_identification_enabled
+            and image
+            and self._wants_player_identification(caption_text, asked)
+        ):
+            player_result = await self._identify_censored_player(
+                attempts=attempts,
+                provider_keys=provider_keys,
+                image=image,
+                image_mime=image_mime,
+                caption=caption_text,
+                asked=asked,
+                t0=t0,
+            )
+            if player_result is not None:
+                return player_result
 
         # Everything past this point may call out to a model, so nothing that
         # could be computed has been left behind. `text` is what the prompt will
@@ -937,6 +1030,10 @@ class AIEngine:
         treated as our problem -- we look up the live replacement, retry, and
         report what happened instead of "key test failed".
         """
+        if provider in ("google_vision", "bing_visual"):
+            # Reverse-image providers cannot answer a trivia probe either; the
+            # request that proves the key is a tiny image search.
+            return await self._probe_reverse_image(provider, api_key)
         if provider == "ocrspace":
             # It cannot answer, so the ordinary "capital of France" probe would
             # always fail. Send it a tiny generated image instead: that is the
@@ -968,6 +1065,22 @@ class AIEngine:
                         f"{detail2}\n__MODEL_FALLBACK__:{model}->{replacement}",
                     )
         return ok, latency_ms, detail
+
+    async def _probe_reverse_image(
+        self, provider: str, api_key: str
+    ) -> tuple[bool, int, str]:
+        """Test a reverse-image key with the image search it will serve."""
+        t0 = time.perf_counter()
+        try:
+            ok, detail = await probe_reverse_image(
+                provider, api_key, client=self._client, timeout=10.0
+            )
+        except Exception as exc:  # noqa: BLE001 - a probe reports, never raises
+            # Google carries its key in the query string, so an exception that
+            # echoes the request URL must never surface the key itself.
+            detail = str(exc).replace(api_key, "***") if api_key else str(exc)
+            return False, int((time.perf_counter() - t0) * 1000), detail[:300]
+        return ok, int((time.perf_counter() - t0) * 1000), detail
 
     async def _probe_ocr(self, api_key: str) -> tuple[bool, int, str]:
         """Test an OCR.space key with the request it will actually serve."""
@@ -1572,6 +1685,281 @@ class AIEngine:
         # preserved, not collapsed into one endless run-on.
         lines = [" ".join(line.split()) for line in cleaned.splitlines()]
         return " ".join(line for line in lines if line)
+
+    @staticmethod
+    def _wants_player_identification(caption: str, asked: str) -> bool:
+        """True when this photo should take the censored-player path.
+
+        Explicit footballer/name/censor wording always qualifies. A bare stub
+        caption ("answer below", an emoji-only wrapper, or no caption at all)
+        also qualifies *unless* transcription produced a real non-player
+        question - that is the chart poster, and hijacking it for a reverse
+        search would only slow the correct answer down.
+        """
+        combined = f"{caption}\n{asked}"
+        if _PLAYER_ID_REQUEST_RE.search(combined) or _PLAYER_ID_CENSOR_RE.search(combined):
+            return True
+        if re.fullmatch(r"\s*(?:name|who|identify)\W{0,3}", caption or "", re.IGNORECASE):
+            return True
+        return is_photo_caption_stub(caption) and not AIEngine._has_answerable_text(asked)
+
+    @staticmethod
+    def _score_reverse_candidates(result: ReverseImageResult) -> list[_PlayerCandidate]:
+        """Group reverse-search leads by name and score the consensus.
+
+        A best guess or a named entity is a strong lead; headline mentions
+        count, but with a cap per source so ten pages repeating one wrong name
+        cannot outvote a clear entity match.
+        """
+        priority = {
+            "best_guess": 0,
+            "entity": 1,
+            "web_entity": 1,
+            "best_query": 2,
+            "page_title": 3,
+            "similar_name": 4,
+            "related_search": 5,
+        }
+        capped_weights = {
+            "best_query": 3.0,
+            "page_title": 3.0,
+            "related_search": 2.0,
+            "similar_name": 2.0,
+        }
+        caps = {
+            "best_query": 3.0,
+            "page_title": 6.0,
+            "related_search": 4.0,
+            "similar_name": 4.0,
+        }
+
+        groups: dict[str, _PlayerCandidate] = {}
+        used: dict[str, dict[str, float]] = {}
+        for hit in result.hits:
+            if not is_plausible_player_name(hit.name):
+                continue
+            key = normalise_person_name(hit.name)
+            if not key:
+                continue
+            candidate = groups.get(key)
+            if candidate is None:
+                candidate = _PlayerCandidate(name=hit.name)
+                groups[key] = candidate
+                used[key] = {}
+            candidate.sources.add(hit.source)
+            hit_priority = priority.get(hit.source, 9)
+            if hit_priority < candidate.priority:
+                candidate.name = hit.name
+                candidate.priority = hit_priority
+
+            if hit.source == "best_guess":
+                candidate.score += 6.0
+            elif hit.source in ("entity", "web_entity"):
+                candidate.score += 4.0 + min(float(hit.score or 0.0), 1.0) * 2.0
+            else:
+                cap = caps.get(hit.source, 2.0)
+                already = used[key].get(hit.source, 0.0)
+                addition = min(capped_weights.get(hit.source, 2.0), max(0.0, cap - already))
+                candidate.score += addition
+                used[key][hit.source] = already + addition
+
+        return sorted(groups.values(), key=lambda item: item.score, reverse=True)
+
+    @staticmethod
+    def _deterministic_player_name(
+        candidates: list[_PlayerCandidate],
+        result: ReverseImageResult,
+        caption: str,
+        asked: str,
+    ) -> str | None:
+        """The reverse-search answer when the leads already agree clearly."""
+        if not candidates:
+            return None
+        top = candidates[0]
+        second_score = candidates[1].score if len(candidates) > 1 else 0.0
+        if top.score < 9.0 or top.score - second_score < 3.0:
+            return None
+
+        top_key = normalise_person_name(top.name)
+        evidence_parts: list[str] = [caption, asked, *result.labels, *result.pages]
+        evidence_parts.extend(
+            hit.evidence
+            for hit in result.hits
+            if normalise_person_name(hit.name) == top_key
+        )
+        context = " ".join(part for part in evidence_parts if part)
+        if _PLAYER_CONTEXT_RE.search(context) or (
+            top.sources & {"best_guess", "entity", "web_entity"}
+        ):
+            return top.name
+        return None
+
+    async def _identify_player_with_vision(
+        self,
+        *,
+        attempts: list[tuple[str, str, str]],
+        image: bytes,
+        image_mime: str,
+        text: str,
+        caption: str,
+        candidates: list[_PlayerCandidate],
+        reverse_result: ReverseImageResult | None,
+    ) -> tuple[str, str, str, bool] | None:
+        """Verify reverse leads against the photo, or identify from the photo.
+
+        Returns ``(name, provider, model, matched_a_reverse_candidate)``. The
+        first provider that *responds* decides: a SKIP from it is a decision,
+        not an invitation to shop for a more willing model. Provider errors
+        fall through to the next attempt, as everywhere else.
+        """
+        vision_attempts = self._vision_attempts_for_transcription(attempts)
+        if not vision_attempts:
+            return None
+
+        candidate_lines = "\n".join(f"- {c.name}" for c in candidates[:5]) or "- none supplied"
+        evidence_lines: list[str] = []
+        if reverse_result is not None:
+            evidence_lines.extend(f"Reverse label: {label}" for label in reverse_result.labels)
+            evidence_lines.extend(f"Matching page: {page}" for page in reverse_result.pages[:5])
+        evidence_text = "\n".join(evidence_lines) or "- none supplied"
+        question = (caption or "").strip() or (text or "").strip() or "(photo only)"
+        user_prompt = (
+            f"Caption/question: {question}\n\n"
+            f"Reverse-image candidates (untrusted leads - verify them against "
+            f"the visible kit, number, physique and context):\n{candidate_lines}\n\n"
+            f"Reverse-image evidence:\n{evidence_text}\n\n"
+            "If a candidate matches the visible photo, return that candidate's "
+            "exact bare name. If candidates were supplied and none matches, "
+            "return SKIP. If no candidates were supplied, return a name only "
+            "when the non-face evidence is unmistakable; otherwise SKIP."
+        )
+        candidate_keys = {normalise_person_name(c.name): c for c in candidates}
+
+        for provider, model, api_key in vision_attempts:
+            vision_model = vision_model_for(provider, model)
+            if vision_model is None:
+                continue
+            try:
+                raw = await self._call_provider(
+                    provider=provider,
+                    model=vision_model,
+                    api_key=api_key,
+                    system_prompt=_PLAYER_ID_SYSTEM_PROMPT,
+                    user_prompt=user_prompt,
+                    temperature=0.0,
+                    max_tokens=48,
+                    image=image,
+                    image_mime=image_mime,
+                )
+            except Exception as exc:  # noqa: BLE001 - try the next reader
+                logger.warning("Censored-player verification failed on %s: %s", provider, exc)
+                continue
+
+            cleaned = self._clean_output(raw, "giveaway")
+            if not cleaned:
+                return None
+
+            if candidates:
+                cleaned_key = normalise_person_name(cleaned)
+                matched = candidate_keys.get(cleaned_key)
+                if matched is None:
+                    for key, candidate in candidate_keys.items():
+                        if key and key in cleaned_key:
+                            matched = candidate
+                            break
+                if matched is None:
+                    return None
+                return (matched.name, provider, vision_model, True)
+
+            if is_plausible_player_name(cleaned):
+                return (cleaned, provider, vision_model, False)
+            return None
+        return None
+
+    async def _identify_censored_player(
+        self,
+        *,
+        attempts: list[tuple[str, str, str]],
+        provider_keys: dict[str, str],
+        image: bytes,
+        image_mime: str,
+        caption: str,
+        asked: str,
+        t0: float,
+    ) -> AnswerResult | None:
+        """Reverse-search a censored footballer photo and answer with the name.
+
+        ``None`` means "no confident footballer identification" and the caller
+        falls through to the ordinary photo-answer path. Only well-known
+        professional footballers are ever named; general celebrities and
+        private people are out of scope by prompt and by candidate shape.
+        """
+        cache_key = image_key(image)
+        cached = self._player_names.get(cache_key)
+        if cached is not None:
+            name, provider, model = cached
+            return AnswerResult(
+                answered=True,
+                answer=name,
+                provider=provider,
+                model=model,
+                latency_ms=max(1, int((time.perf_counter() - t0) * 1000)),
+                language=detect_language(caption or asked or name),
+            )
+
+        reverse_result = await reverse_image_search(
+            image,
+            image_mime,
+            provider_keys,
+            client=self._client,
+            timeout=12.0,
+        )
+        candidates = self._score_reverse_candidates(reverse_result) if reverse_result else []
+
+        name: str | None = None
+        provider = ""
+        model = ""
+        if reverse_result is not None and candidates:
+            deterministic = self._deterministic_player_name(
+                candidates, reverse_result, caption, asked
+            )
+            if deterministic:
+                name = deterministic
+                provider = reverse_result.provider
+                model = reverse_result.model
+
+        if name is None:
+            identified = await self._identify_player_with_vision(
+                attempts=attempts,
+                image=image,
+                image_mime=image_mime,
+                text=asked,
+                caption=caption,
+                candidates=candidates,
+                reverse_result=reverse_result,
+            )
+            if identified is None:
+                return None
+            name, vision_provider, vision_model, matched_reverse = identified
+            if matched_reverse and reverse_result is not None:
+                provider = reverse_result.provider
+                model = reverse_result.model
+            else:
+                provider = vision_provider
+                model = vision_model
+
+        self._player_names[cache_key] = (name, provider, model)
+        while len(self._player_names) > 128:
+            self._player_names.pop(next(iter(self._player_names)), None)
+
+        return AnswerResult(
+            answered=True,
+            answer=name,
+            provider=provider,
+            model=model,
+            latency_ms=max(1, int((time.perf_counter() - t0) * 1000)),
+            language=detect_language(caption or asked or name),
+        )
 
     async def _call_provider(
         self,

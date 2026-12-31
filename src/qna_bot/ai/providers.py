@@ -279,6 +279,49 @@ PROVIDERS: dict[str, ProviderSpec] = {
             ),
         ),
     ),
+    "google_vision": ProviderSpec(
+        slug="google_vision",
+        name="Google Cloud Vision",
+        emoji="🔍",
+        signup_url="https://console.cloud.google.com/apis/credentials",
+        base_url="https://vision.googleapis.com/v1",
+        # No model choice either: Web Detection is the feature. The preset
+        # exists so the dashboard has something real to show and probe.
+        default_model="web-detection",
+        key_prefixes=("AIza",),
+        key_min_length=39,
+        # Finds the same photograph elsewhere on the web. It cannot answer a
+        # trivia question, so it must never be offered as a chat provider.
+        capabilities=frozenset({"reverse_image"}),
+        presets=(
+            ModelPreset(
+                "web-detection",
+                "Web Detection",
+                "Reverse-image matching for censored footballer photos",
+                supports_vision=True,
+            ),
+        ),
+    ),
+    "bing_visual": ProviderSpec(
+        slug="bing_visual",
+        name="Bing Visual Search",
+        emoji="🧭",
+        signup_url="https://www.microsoft.com/en-us/bing/apis",
+        base_url="https://api.bing.microsoft.com/v7.0/images",
+        default_model="visualsearch",
+        key_prefixes=(),
+        # Azure subscription keys are opaque tokens; the HTTP probe decides.
+        key_min_length=16,
+        capabilities=frozenset({"reverse_image"}),
+        presets=(
+            ModelPreset(
+                "visualsearch",
+                "Visual Search",
+                "Reverse-image insights and entity matching",
+                supports_vision=True,
+            ),
+        ),
+    ),
 }
 
 

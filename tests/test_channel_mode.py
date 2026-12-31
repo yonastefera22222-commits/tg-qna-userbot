@@ -242,6 +242,9 @@ async def test_channel_question_is_answered_by_dm_not_in_the_channel(tmp_path) -
         event.reply.assert_not_awaited()
         event.respond.assert_not_awaited()
         assert len(ai_calls) == 1
+        # Channel Q&A is where censored-player giveaway photos arrive, so the
+        # synthetic channel group carries the identification feature on.
+        assert ai_calls[0]["player_identification_enabled"] is True
         assert mgr.counters["answers_sent"] == 1
         assert any(
             d["outcome"] == "answered" and "DM @destuser" in str(d["detail"])

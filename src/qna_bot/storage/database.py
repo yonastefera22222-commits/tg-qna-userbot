@@ -27,6 +27,8 @@ SECRET_SETTING_KEYS = frozenset(
         "api_key_apinex",
         "api_key_mistral",
         "api_key_ocrspace",
+        "api_key_google_vision",
+        "api_key_bing_visual",
         # Exness Trader API credentials. The private key signs every request,
         # so it is as sensitive as any AI key and is encrypted the same way.
         "exness_api_key",
@@ -94,6 +96,12 @@ class GroupConfig:
     #: Answer questions that are asked as an image (screenshot of a quiz, photo
     #: of a question). Requires a vision-capable model.
     vision_enabled: bool = True
+    #: Identify a professional footballer in a photo whose face is censored
+    #: (scribbled out, blurred, cropped, or blacked over) by reverse-image
+    #: search, answering with the player's name only. Off by default in
+    #: ordinary groups because it can spend a reverse-search call; Channel
+    #: Q&A mode turns it on for its synthetic route.
+    identify_censored_players_enabled: bool = False
     #: Treat this group as a Forex/trading group: recognise trader shorthand
     #: ("EURUSD?", "GU bias") and answer with FX conventions plus a strict
     #: no-invented-prices rule.
@@ -231,6 +239,7 @@ class Database:
                 trigger_keywords TEXT NOT NULL DEFAULT '',
                 context_messages INTEGER NOT NULL DEFAULT 0,
                 vision_enabled INTEGER NOT NULL DEFAULT 1,
+                identify_censored_players_enabled INTEGER NOT NULL DEFAULT 0,
                 forex_enabled INTEGER NOT NULL DEFAULT 0,
                 forex_live_data INTEGER NOT NULL DEFAULT 1,
                 first_comment_enabled INTEGER NOT NULL DEFAULT 0,
@@ -309,6 +318,7 @@ class Database:
 
         additions = {
             "vision_enabled": "INTEGER NOT NULL DEFAULT 1",
+            "identify_censored_players_enabled": "INTEGER NOT NULL DEFAULT 0",
             "forex_enabled": "INTEGER NOT NULL DEFAULT 0",
             "forex_live_data": "INTEGER NOT NULL DEFAULT 1",
             "first_comment_enabled": "INTEGER NOT NULL DEFAULT 0",
@@ -460,6 +470,11 @@ class Database:
             trigger_keywords=str(row["trigger_keywords"]),
             context_messages=int(row["context_messages"]),
             vision_enabled=bool(row["vision_enabled"]) if "vision_enabled" in row.keys() else True,
+            identify_censored_players_enabled=(
+                bool(row["identify_censored_players_enabled"])
+                if "identify_censored_players_enabled" in row.keys()
+                else False
+            ),
             forex_enabled=bool(row["forex_enabled"]) if "forex_enabled" in row.keys() else False,
             forex_live_data=bool(row["forex_live_data"]) if "forex_live_data" in row.keys() else True,
             first_comment_enabled=(
@@ -516,14 +531,14 @@ class Database:
                 chat_id, title, username, enabled, sender_filter, answer_style,
                 detection_mode, local_math_enabled, cooldown_seconds,
                 human_delay_ms, reply_to_message, trigger_keywords, context_messages,
-                vision_enabled, forex_enabled, forex_live_data,
+                vision_enabled, identify_censored_players_enabled, forex_enabled, forex_live_data,
                 first_comment_enabled, screenshot_enabled, channel_posts_only,
                 first_comment_triggers, screenshot_triggers
             ) VALUES (
                 :chat_id, :title, :username, :enabled, :sender_filter, :answer_style,
                 :detection_mode, :local_math_enabled, :cooldown_seconds,
                 :human_delay_ms, :reply_to_message, :trigger_keywords, :context_messages,
-                :vision_enabled, :forex_enabled, :forex_live_data,
+                :vision_enabled, :identify_censored_players_enabled, :forex_enabled, :forex_live_data,
                 :first_comment_enabled, :screenshot_enabled, :channel_posts_only,
                 :first_comment_triggers, :screenshot_triggers
             )
@@ -541,6 +556,7 @@ class Database:
                 trigger_keywords = excluded.trigger_keywords,
                 context_messages = excluded.context_messages,
                 vision_enabled = excluded.vision_enabled,
+                identify_censored_players_enabled = excluded.identify_censored_players_enabled,
                 forex_enabled = excluded.forex_enabled,
                 forex_live_data = excluded.forex_live_data,
                 first_comment_enabled = excluded.first_comment_enabled,
@@ -555,6 +571,7 @@ class Database:
                 "local_math_enabled": int(group.local_math_enabled),
                 "reply_to_message": int(group.reply_to_message),
                 "vision_enabled": int(group.vision_enabled),
+                "identify_censored_players_enabled": int(group.identify_censored_players_enabled),
                 "forex_enabled": int(group.forex_enabled),
                 "forex_live_data": int(group.forex_live_data),
                 "first_comment_enabled": int(group.first_comment_enabled),
@@ -991,6 +1008,9 @@ class Database:
                 trigger_keywords=str(g_dict.get("trigger_keywords", "")),
                 context_messages=int(g_dict.get("context_messages", 0)),
                 vision_enabled=bool(g_dict.get("vision_enabled", True)),
+                identify_censored_players_enabled=bool(
+                    g_dict.get("identify_censored_players_enabled", False)
+                ),
                 forex_enabled=bool(g_dict.get("forex_enabled", False)),
                 forex_live_data=bool(g_dict.get("forex_live_data", True)),
                 first_comment_enabled=bool(g_dict.get("first_comment_enabled", False)),
