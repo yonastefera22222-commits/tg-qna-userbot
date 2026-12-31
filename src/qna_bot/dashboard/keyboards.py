@@ -387,6 +387,13 @@ def group_config_kb(group: GroupConfig, back_page: int, mode_flag: str) -> Inlin
         callback_data=f"gcfg:{cid}:vision:{back_page}:{mode_flag}",
     )
     b.button(
+        text=(
+            f"⚽ Identify Censored Players: "
+            f"{'ON' if group.identify_censored_players_enabled else 'OFF'}"
+        ),
+        callback_data=f"gcfg:{cid}:playerid:{back_page}:{mode_flag}",
+    )
+    b.button(
         text=f"💱 Forex Trading Mode: {'ON' if group.forex_enabled else 'OFF'}",
         callback_data=f"gcfg:{cid}:forex:{back_page}:{mode_flag}",
     )
@@ -424,7 +431,7 @@ def group_config_kb(group: GroupConfig, back_page: int, mode_flag: str) -> Inlin
     # two conditional buttons, and a positional adjust() shifts every row after
     # a conditional one, which is how "add a button" becomes "regroup the whole
     # screen". One button per row for the wide toggles, then real pairs.
-    b.adjust(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
+    b.adjust(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
     return b.as_markup()
 
 

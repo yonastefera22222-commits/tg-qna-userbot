@@ -1,0 +1,584 @@
+"""Censored footballer photos: reverse-image search, scoped player answers.
+
+The feature being pinned here is deliberately narrow. A host posts a
+professional footballer with the face scribbled out and expects the name. The
+bot may use reverse-image leads and visible non-face evidence, but it must
+never turn into a general celebrity/private-person identifier, and a weak
+match must fall through to the ordinary photo answer instead of posting a
+confident wrong name.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import sqlite3
+from unittest.mock import AsyncMock, MagicMock
+
+import httpx
+import pytest
+
+from qna_bot.ai import engine as engine_module
+from qna_bot.ai.engine import AIEngine
+from qna_bot.ai.providers import PROVIDERS, chat_provider_keys, chat_providers
+from qna_bot.ai.reverse_image import (
+    ReverseImageHit,
+    ReverseImageResult,
+    is_plausible_player_name,
+    reverse_image_search,
+)
+from qna_bot.dashboard.keyboards import group_config_kb
+from qna_bot.storage.crypto import SecretCipher
+from qna_bot.storage.database import SECRET_SETTING_KEYS, Database, GroupConfig
+
+PNG = base64.b64decode(
+    "iVBORw0KGgoAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+)
+
+
+def _buttons(markup):
+    return [b for row in markup.inline_keyboard for b in row]
+
+
+def _consensus_result() -> ReverseImageResult:
+    return ReverseImageResult(
+        provider="google_vision",
+        model="web-detection",
+        hits=(
+            ReverseImageHit("Bukayo Saka", "best_guess", evidence="Bukayo Saka"),
+            ReverseImageHit("Bukayo Saka", "web_entity", 0.91, "Bukayo Saka"),
+            ReverseImageHit(
+                "Bukayo Saka",
+                "page_title",
+                evidence="Bukayo Saka celebrates for Arsenal https://example.com/saka",
+            ),
+        ),
+        labels=("Bukayo Saka",),
+        pages=("Bukayo Saka celebrates for Arsenal https://example.com/saka",),
+    )
+
+
+# ---------------------------------------------------------------------------
+# The reverse-search clients
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_google_vision_web_detection_sends_image_bytes_and_parses_leads() -> None:
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "responses": [
+                    {
+                        "webDetection": {
+                            "bestGuessLabels": [{"label": "Bukayo Saka"}],
+                            "webEntities": [
+                                {"description": "Bukayo Saka", "score": 0.91},
+                                {"description": "Arsenal F.C.", "score": 0.7},
+                            ],
+                            "pagesWithMatchingImages": [
+                                {
+                                    "pageTitle": "Bukayo Saka celebrates for Arsenal",
+                                    "url": "https://example.com/saka",
+                                }
+                            ],
+                            "fullMatchingImages": [{"url": "https://example.com/saka.jpg"}],
+                        }
+                    }
+                ]
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        result = await reverse_image_search(
+            PNG, "image/png", {"google_vision": "AIza" + "x" * 35}, client=client
+        )
+    finally:
+        await client.aclose()
+
+    assert result is not None
+    assert result.provider == "google_vision"
+    assert "Bukayo Saka" in {hit.name for hit in result.hits}
+    assert "vision.googleapis.com" in seen["url"]
+    request = seen["body"]["requests"][0]
+    assert request["features"] == [{"type": "WEB_DETECTION", "maxResults": 10}]
+    assert request["image"]["content"] == base64.b64encode(PNG).decode("ascii")
+
+
+@pytest.mark.asyncio
+async def test_bing_visual_search_uploads_multipart_and_parses_entity() -> None:
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["key"] = request.headers.get("ocp-apim-subscription-key")
+        seen["body"] = request.content
+        return httpx.Response(
+            200,
+            json={
+                "tags": [
+                    {
+                        "displayName": "",
+                        "actions": [
+                            {
+                                "actionType": "PagesIncluding",
+                                "data": {
+                                    "value": [
+                                        {
+                                            "name": "Bukayo Saka celebrates for Arsenal",
+                                            "hostPageUrl": "https://example.com/saka",
+                                        }
+                                    ]
+                                },
+                            },
+                            {
+                                "actionType": "BestRepresentativeQuery",
+                                "displayName": "Bukayo Saka Arsenal",
+                            },
+                        ],
+                    },
+                    {
+                        "displayName": "Bukayo Saka",
+                        "actions": [
+                            {
+                                "actionType": "Entity",
+                                "displayName": "Bukayo Saka",
+                                "data": {"name": "Bukayo Saka", "description": "Bukayo Saka"},
+                            }
+                        ],
+                    },
+                ]
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        result = await reverse_image_search(
+            PNG, "image/png", {"bing_visual": "b" * 32}, client=client
+        )
+    finally:
+        await client.aclose()
+
+    assert result is not None
+    assert result.provider == "bing_visual"
+    assert "Bukayo Saka" in {hit.name for hit in result.hits}
+    assert seen["key"] == "b" * 32
+    assert b'name="image"' in seen["body"]
+    assert b"knowledgeRequest" in seen["body"]
+
+
+@pytest.mark.asyncio
+async def test_reverse_search_a_provider_outage_is_still_not_an_error() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("down", request=request)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        result = await reverse_image_search(
+            PNG, "image/png", {"google_vision": "AIza" + "x" * 35}, client=client
+        )
+    finally:
+        await client.aclose()
+    assert result is None
+
+
+def test_reverse_providers_are_key_only_and_never_chat_providers() -> None:
+    from qna_bot.dashboard.handlers.ai_settings import api_key_problem
+
+    for slug in ("google_vision", "bing_visual"):
+        spec = PROVIDERS[slug]
+        assert spec.capabilities == frozenset({"reverse_image"})
+        assert slug not in {s.slug for s in chat_providers()}
+        assert f"api_key_{slug}" in SECRET_SETTING_KEYS
+    assert api_key_problem(PROVIDERS["google_vision"], "AIza" + "x" * 35) is None
+    assert api_key_problem(PROVIDERS["bing_visual"], "b" * 32) is None
+
+
+@pytest.mark.asyncio
+async def test_reverse_keys_are_stored_but_do_not_count_as_chat_keys(tmp_path) -> None:
+    db = Database(tmp_path / "t.db", SecretCipher.from_env_or_file(None, tmp_path / ".k"))
+    await db.connect()
+    try:
+        await db.set_provider_key("google_vision", "AIza" + "x" * 35)
+        await db.set_provider_key("bing_visual", "b" * 32)
+        keys = await db.get_all_provider_keys()
+        assert keys["google_vision"] == "AIza" + "x" * 35
+        assert keys["bing_visual"] == "b" * 32
+        assert chat_provider_keys(keys) == {}
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_reverse_key_probes_use_an_image_search() -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        if "vision.googleapis.com" in str(request.url):
+            return httpx.Response(200, json={"responses": [{}]})
+        return httpx.Response(200, json={"tags": []})
+
+    engine = AIEngine()
+    engine._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))  # type: ignore[assignment]
+    try:
+        ok, _ms, detail = await engine.test_connection(
+            "google_vision", "web-detection", "AIza" + "x" * 35
+        )
+        assert ok, detail
+        assert any("vision.googleapis.com" in url for url in seen)
+
+        seen.clear()
+        ok, _ms, detail = await engine.test_connection("bing_visual", "visualsearch", "b" * 32)
+        assert ok, detail
+        assert any("api.bing.microsoft.com" in url for url in seen)
+    finally:
+        await engine.close()
+
+
+# ---------------------------------------------------------------------------
+# Name shape: teams and headline verbs are not answers
+# ---------------------------------------------------------------------------
+
+
+def test_plausible_player_names_reject_teams_and_headline_words() -> None:
+    assert is_plausible_player_name("Bukayo Saka")
+    assert is_plausible_player_name("Virgil van Dijk")
+    assert is_plausible_player_name("Trent Alexander-Arnold")
+    assert not is_plausible_player_name("Arsenal")
+    assert not is_plausible_player_name("Premier League")
+    assert not is_plausible_player_name("Saka Celebrates")
+    assert not is_plausible_player_name("Arsenal player")
+
+
+def test_player_path_trigger_scopes_to_player_and_photo_only_posts() -> None:
+    assert AIEngine._wants_player_identification("Who is this player?", "Who is this player?")
+    assert AIEngine._wants_player_identification("Guess the player", "Guess the player")
+    assert AIEngine._wants_player_identification("", "")
+    assert AIEngine._wants_player_identification("", "Fly Emirates")
+    # A transcribed chart question must not be hijacked.
+    assert not AIEngine._wants_player_identification(
+        "", "What was the highest gold price this week?"
+    )
+    assert not AIEngine._wants_player_identification(
+        "What mountain is this?", "What mountain is this?"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Engine behaviour
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_engine_answers_from_consensus_reverse_hits_without_a_chat_call(monkeypatch) -> None:
+    calls = {"reverse": 0}
+
+    async def fake_reverse(*_args, **_kwargs):
+        calls["reverse"] += 1
+        return _consensus_result()
+
+    monkeypatch.setattr(engine_module, "reverse_image_search", fake_reverse)
+
+    engine = AIEngine()
+
+    async def boom(**_kwargs):
+        raise AssertionError("a consensus reverse match must not need a chat call")
+
+    engine._call_provider = boom  # type: ignore[method-assign]
+    try:
+        kwargs = {
+            "text": "Who is this player?",
+            "answer_style": "giveaway",
+            "primary_provider": "groq",
+            "primary_model": "openai/gpt-oss-20b",
+            "provider_keys": {"google_vision": "AIza" + "x" * 35},
+            "local_math_enabled": False,
+            "player_identification_enabled": True,
+            "image": PNG,
+            "image_mime": "image/png",
+        }
+        res = await engine.answer_question(**kwargs)
+        assert res.answered and res.answer == "Bukayo Saka"
+        assert res.provider == "google_vision"
+
+        # The same reposted photo is answered from the cache, not bought twice.
+        res2 = await engine.answer_question(**kwargs)
+        assert res2.answer == "Bukayo Saka"
+        assert calls["reverse"] == 1
+    finally:
+        await engine.close()
+
+
+@pytest.mark.asyncio
+async def test_engine_verifies_ambiguous_reverse_candidates_against_the_photo(monkeypatch) -> None:
+    result = ReverseImageResult(
+        provider="google_vision",
+        model="web-detection",
+        hits=(
+            ReverseImageHit("Bukayo Saka", "web_entity", 0.40, "Bukayo Saka"),
+            ReverseImageHit("Gabriel Martinelli", "web_entity", 0.39, "Gabriel Martinelli"),
+        ),
+    )
+
+    async def fake_reverse(*_args, **_kwargs):
+        return result
+
+    monkeypatch.setattr(engine_module, "reverse_image_search", fake_reverse)
+    captured: dict = {}
+
+    async def fake_call(**kwargs):
+        captured.update(kwargs)
+        return "Gabriel Martinelli"
+
+    engine = AIEngine()
+    engine._call_provider = fake_call  # type: ignore[method-assign]
+    try:
+        res = await engine.answer_question(
+            text="Guess the player",
+            answer_style="giveaway",
+            primary_provider="groq",
+            primary_model="openai/gpt-oss-20b",
+            provider_keys={"groq": "k", "google_vision": "AIza" + "x" * 35},
+            local_math_enabled=False,
+            player_identification_enabled=True,
+            image=PNG,
+            image_mime="image/png",
+        )
+        assert res.answered and res.answer == "Gabriel Martinelli"
+        # The specialist prompt is footballer-only, and the candidates are leads
+        # to verify against the visible kit/number/physique - not an answer key.
+        assert "professional association football" in captured["system_prompt"]
+        assert "Bukayo Saka" in captured["user_prompt"]
+        assert "Gabriel Martinelli" in captured["user_prompt"]
+    finally:
+        await engine.close()
+
+
+@pytest.mark.asyncio
+async def test_engine_rejects_a_model_name_that_is_not_a_reverse_candidate(monkeypatch) -> None:
+    result = ReverseImageResult(
+        provider="google_vision",
+        model="web-detection",
+        hits=(ReverseImageHit("Bukayo Saka", "web_entity", 0.40, "Bukayo Saka"),),
+    )
+
+    async def fake_reverse(*_args, **_kwargs):
+        return result
+
+    monkeypatch.setattr(engine_module, "reverse_image_search", fake_reverse)
+
+    async def fake_call(**kwargs):
+        if "professional association football" in kwargs["system_prompt"]:
+            return "Gabriel Martinelli"  # not among the reverse leads: reject it
+        return "ordinary answer"
+
+    engine = AIEngine()
+    engine._call_provider = fake_call  # type: ignore[method-assign]
+    try:
+        res = await engine.answer_question(
+            text="Who is this player?",
+            answer_style="giveaway",
+            primary_provider="groq",
+            primary_model="openai/gpt-oss-20b",
+            provider_keys={"groq": "k", "google_vision": "AIza" + "x" * 35},
+            local_math_enabled=False,
+            player_identification_enabled=True,
+            image=PNG,
+            image_mime="image/png",
+        )
+        # Rejected by the player path, then answered by the ordinary path.
+        assert res.answer == "ordinary answer"
+        assert res.provider == "groq"
+    finally:
+        await engine.close()
+
+
+@pytest.mark.asyncio
+async def test_player_identification_is_off_unless_enabled(monkeypatch) -> None:
+    async def boom_reverse(*_args, **_kwargs):
+        raise AssertionError("reverse search must not run while the feature is off")
+
+    monkeypatch.setattr(engine_module, "reverse_image_search", boom_reverse)
+
+    engine = AIEngine()
+    engine._call_provider = AsyncMock(return_value="Bukayo Saka")  # type: ignore[method-assign]
+    try:
+        res = await engine.answer_question(
+            text="Who is this player?",
+            answer_style="giveaway",
+            primary_provider="groq",
+            primary_model="qwen/qwen3.8-27b",
+            provider_keys={"groq": "k"},
+            local_math_enabled=False,
+            image=PNG,
+            image_mime="image/png",
+        )
+        assert res.answer == "Bukayo Saka"
+        engine._call_provider.assert_awaited()  # type: ignore[attr-defined]
+    finally:
+        await engine.close()
+
+
+@pytest.mark.asyncio
+async def test_a_transcribed_chart_question_is_not_hijacked_by_the_player_path(monkeypatch) -> None:
+    async def boom_reverse(*_args, **_kwargs):
+        raise AssertionError("a chart question must not spend a reverse search")
+
+    monkeypatch.setattr(engine_module, "reverse_image_search", boom_reverse)
+
+    engine = AIEngine()
+
+    async def fake_transcribe(**_kwargs):
+        return "What was the highest gold price this week?"
+
+    async def no_period(*_args, **_kwargs):
+        return None
+
+    async def fake_call(**_kwargs):
+        return "1950"
+
+    engine._transcribe_image = fake_transcribe  # type: ignore[method-assign]
+    engine.market_feed.period_answer = no_period  # type: ignore[method-assign]
+    engine._call_provider = fake_call  # type: ignore[method-assign]
+    try:
+        res = await engine.answer_question(
+            text="",
+            answer_style="giveaway",
+            primary_provider="groq",
+            primary_model="qwen/qwen3.8-27b",
+            provider_keys={"groq": "k"},
+            local_math_enabled=True,
+            player_identification_enabled=True,
+            forex_group=True,
+            live_data=True,
+            image=PNG,
+            image_mime="image/png",
+        )
+        assert res.answer == "1950"
+    finally:
+        await engine.close()
+
+
+# ---------------------------------------------------------------------------
+# Storage and the dashboard switch
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_old_database_gains_the_player_column_and_saves_it(tmp_path) -> None:
+    path = tmp_path / "old.db"
+    con = sqlite3.connect(path)
+    con.executescript(
+        """
+        CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE groups (chat_id INTEGER PRIMARY KEY, title TEXT NOT NULL, username TEXT,
+          enabled INTEGER NOT NULL DEFAULT 0, sender_filter TEXT NOT NULL DEFAULT 'admins',
+          answer_style TEXT NOT NULL DEFAULT 'giveaway',
+          detection_mode TEXT NOT NULL DEFAULT 'giveaway_aggressive',
+          local_math_enabled INTEGER NOT NULL DEFAULT 1, cooldown_seconds REAL NOT NULL DEFAULT 1.0,
+          human_delay_ms INTEGER NOT NULL DEFAULT 0, reply_to_message INTEGER NOT NULL DEFAULT 1,
+          trigger_keywords TEXT NOT NULL DEFAULT '', context_messages INTEGER NOT NULL DEFAULT 0);
+        INSERT INTO groups (chat_id, title, enabled) VALUES (-100, 'Legacy', 1);
+        """
+    )
+    con.commit()
+    con.close()
+
+    db = Database(path, SecretCipher.from_env_or_file(None, tmp_path / ".k"))
+    await db.connect()
+    try:
+        groups = await db.list_groups()
+        assert groups[0].identify_censored_players_enabled is False
+
+        groups[0].identify_censored_players_enabled = True
+        await db.save_group(groups[0])
+        restored = await db.get_group(-100)
+        assert restored is not None and restored.identify_censored_players_enabled is True
+    finally:
+        await db.close()
+
+
+def test_group_settings_keyboard_offers_the_player_switch() -> None:
+    group = GroupConfig(chat_id=-100, title="Quiz")
+    buttons = _buttons(group_config_kb(group, 0, "d"))
+    switch = next(b for b in buttons if "Identify Censored Players" in (b.text or ""))
+    assert switch.callback_data == "gcfg:-100:playerid:0:d"
+    assert switch.text is not None and switch.text.endswith("OFF")
+    assert all(len(row) == 1 for row in group_config_kb(group, 0, "d").inline_keyboard)
+
+    group.identify_censored_players_enabled = True
+    buttons = _buttons(group_config_kb(group, 0, "d"))
+    switch = next(b for b in buttons if "Identify Censored Players" in (b.text or ""))
+    assert switch.text is not None and switch.text.endswith("ON")
+
+
+@pytest.mark.asyncio
+async def test_tapping_the_player_switch_saves_it(tmp_path) -> None:
+    from qna_bot.dashboard.handlers.groups import cb_group_cfg_update
+
+    db = Database(tmp_path / "t.db", SecretCipher.from_env_or_file(None, tmp_path / ".k"))
+    await db.connect()
+    try:
+        await db.upsert_group_metadata(-100, "Quiz")
+        ctx, state = _ctx_and_state(db, tmp_path)
+
+        callback = _Callback("gcfg:-100:playerid:0:d")
+        await cb_group_cfg_update(callback, ctx, state)
+        group = await db.get_group(-100)
+        assert group is not None and group.identify_censored_players_enabled is True
+        assert "Identify Censored Players" in callback.shown_text
+
+        callback2 = _Callback("gcfg:-100:playerid:0:d")
+        await cb_group_cfg_update(callback2, ctx, state)
+        group = await db.get_group(-100)
+        assert group is not None and group.identify_censored_players_enabled is False
+    finally:
+        await db.close()
+
+
+class _Callback:
+    def __init__(self, data: str) -> None:
+        self.data = data
+        self.message = MagicMock()
+        self.message.edit_text = AsyncMock()
+        self.message.answer = AsyncMock()
+        self.bot = MagicMock()
+        self.bot.edit_message_text = AsyncMock()
+
+    async def answer(self, text: str | None = None, show_alert: bool = False, **_kw) -> None:
+        self.answer_text = text
+
+    @property
+    def shown_text(self) -> str:
+        if self.message.edit_text.await_args is not None:
+            return self.message.edit_text.await_args.args[0]
+        if self.bot.edit_message_text.await_args is not None:
+            return self.bot.edit_message_text.await_args.kwargs.get("text", "")
+        return ""
+
+
+def _state():
+    state = MagicMock()
+    store: dict = {}
+    state.get_data = AsyncMock(side_effect=lambda: dict(store))
+    state.update_data = AsyncMock(side_effect=lambda **kw: store.update(kw))
+    state.set_state = AsyncMock()
+    return state
+
+
+def _ctx_and_state(db: Database, tmp_path):
+    from qna_bot.dashboard.context import AppContext
+
+    env = MagicMock()
+    env.db_path = tmp_path / "t.db"
+    userbot = MagicMock()
+    userbot.reload_cache = AsyncMock()
+    userbot.refresh_group_admins = AsyncMock(return_value=set())
+    ctx = AppContext(env=env, db=db, ai=MagicMock(), userbot=userbot)
+    return ctx, _state()

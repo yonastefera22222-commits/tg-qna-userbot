@@ -105,6 +105,13 @@ def _group_settings_text(group: GroupConfig) -> str:
         "   button to send or replace it. It posts immediately - both races\n"
         "   skip the human delay, because a delay loses a race. <b>SS trigger\n"
         "   words</b> below add your own signals, matched anywhere and first.\n"
+        "• <b>⚽ Identify Censored Players</b> reverse-image searches a "
+        "footballer photo whose face is scribbled out, blurred, cropped, or "
+        "blacked over and replies with only the player's name when the match "
+        "is confident. It is footballer-only - never private people or "
+        "general celebrities - and weak matches fall through to the normal "
+        "photo answer. For true reverse matching, save a Google Cloud Vision "
+        "or Bing Visual Search key under AI Providers &amp; Models.\n"
         f"• <b>🏷 Trigger Keywords:</b> {kw}\n"
         "• <b>📢 Only Paired-Channel Posts</b> answers only the mirrored posts of "
         "the\n"
@@ -383,6 +390,10 @@ async def cb_group_cfg_update(
         group.screenshot_enabled = True
     elif field == "vision":
         group.vision_enabled = not group.vision_enabled
+    elif field == "playerid":
+        group.identify_censored_players_enabled = (
+            not group.identify_censored_players_enabled
+        )
     elif field == "forex":
         group.forex_enabled = not group.forex_enabled
     elif field == "fxlive":
