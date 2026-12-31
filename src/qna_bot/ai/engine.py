@@ -81,7 +81,7 @@ _PLAYER_ID_CENSOR_RE = re.compile(
     re.IGNORECASE,
 )
 _PLAYER_CONTEXT_RE = re.compile(
-    r"\b(?:football|soccer|premier\s+league|champions\s+league|europa\s+league|world\s+cup|"
+    r"\b(?:football|soccer|player|footballer|premier\s+league|champions\s+league|europa\s+league|world\s+cup|"
     r"goalkeeper|striker|midfielder|defender|winger|full-?back|captain|club|stadium)\b|"
     r"\b(?:arsenal|liverpool|chelsea|manchester|barcelona|madrid|juventus|bayern|dortmund|"
     r"paris\s+saint[-\s]germain)\b",
@@ -1788,8 +1788,10 @@ class AIEngine:
             if normalise_person_name(hit.name) == top_key
         )
         context = " ".join(part for part in evidence_parts if part)
+        # A Lens related-search query ("best_query") is Google's own label for
+        # what the picture shows, as strong a lead as a best-guess label.
         if _PLAYER_CONTEXT_RE.search(context) or (
-            top.sources & {"best_guess", "entity", "web_entity"}
+            top.sources & {"best_guess", "entity", "web_entity", "best_query"}
         ):
             return top.name
         return None
@@ -1857,6 +1859,10 @@ class AIEngine:
 
             cleaned = self._clean_output(raw, "giveaway")
             if not cleaned:
+                logger.info(
+                    "Censored-player verification on %s returned no readable answer",
+                    provider,
+                )
                 return None
 
             if candidates:
@@ -1868,6 +1874,13 @@ class AIEngine:
                             matched = candidate
                             break
                 if matched is None:
+                    logger.info(
+                        "Censored-player verification on %s answered %r, which matches "
+                        "none of the reverse candidates %s",
+                        provider,
+                        cleaned[:80],
+                        [c.name for c in candidates[:5]],
+                    )
                     return None
                 return (matched.name, provider, vision_model, True)
 
@@ -1915,6 +1928,12 @@ class AIEngine:
             timeout=12.0,
         )
         candidates = self._score_reverse_candidates(reverse_result) if reverse_result else []
+        logger.info(
+            "Censored-player reverse search: provider=%s hits=%d candidates=%s",
+            reverse_result.provider if reverse_result else "none",
+            len(reverse_result.hits) if reverse_result else 0,
+            [(c.name, round(c.score, 1)) for c in candidates[:3]],
+        )
 
         name: str | None = None
         provider = ""
@@ -1939,6 +1958,12 @@ class AIEngine:
                 reverse_result=reverse_result,
             )
             if identified is None:
+                logger.info(
+                    "Censored-player identification missed (provider=%s, candidates=%d); "
+                    "falling through to the ordinary photo answer",
+                    reverse_result.provider if reverse_result else "none",
+                    len(candidates),
+                )
                 return None
             name, vision_provider, vision_model, matched_reverse = identified
             if matched_reverse and reverse_result is not None:

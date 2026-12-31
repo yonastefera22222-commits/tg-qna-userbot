@@ -185,6 +185,12 @@ def _clean_name(value: object) -> str:
         text,
         flags=re.IGNORECASE,
     )
+    # Page titles append the site after a separator ("Bukayo Saka - Wikipedia",
+    # "Bukayo Saka | Fandom"). Keeping the suffix makes every such title a
+    # different candidate, so the same player's consensus never adds up.
+    parts = re.split(r"\s+[-–—|]\s+", text)
+    if len(parts) > 1 and 1 <= len(parts[0].split()) <= 4:
+        text = parts[0].strip()
     if "," in text:
         left = text.split(",", 1)[0].strip()
         if 1 <= len(left.split()) <= 4:
@@ -857,10 +863,17 @@ def _parse_serpapi_lens(body: dict) -> ReverseImageResult:
             clean_query = _clean_name(query)
             if clean_query and is_plausible_player_name(clean_query):
                 hits.append(ReverseImageHit(clean_query, "best_query", evidence=query))
+        # Lens flags results that are the same image, not merely similar.
+        # That is the strongest lead a visual match can carry, so it also
+        # counts as an entity hit for the cleaned name.
+        if item.get("exact_matches") is True and clean and is_plausible_player_name(clean):
+            hits.append(ReverseImageHit(clean, "entity", evidence=evidence))
 
     for key, source in (
         ("exact_matches", "page_title"),
-        ("visual_matches", "similar_name"),
+        # Visual matches are web pages Lens matched, not just lookalike
+        # thumbnails: their titles carry the same weight as page titles.
+        ("visual_matches", "page_title"),
         ("related_content", "related_search"),
         ("organic_results", "page_title"),
     ):
@@ -901,10 +914,14 @@ async def _serpapi_lens_search(
             SERPAPI_IMAGE_URL,
             files={"image": (filename, data_bytes, data_mime)},
             data={"api_key": api_key},
-            timeout=timeout,
+            timeout=max(timeout, 20.0),
         )
         if upload.status_code != 200:
-            logger.warning("SerpApi image upload HTTP %s", upload.status_code)
+            logger.warning(
+                "SerpApi image upload HTTP %s: %s",
+                upload.status_code,
+                _response_error(upload)[:200],
+            )
             return None
         try:
             image_id = upload.json().get("image_id")
@@ -922,13 +939,19 @@ async def _serpapi_lens_search(
                 "type": "all",
                 "hl": "en",
             },
-            timeout=max(timeout, 25.0),
+            # A Lens scrape routinely takes longer than a chat call; a 25s
+            # ceiling turned slow-but-successful searches into silent misses.
+            timeout=max(timeout, 45.0),
         )
     except Exception as exc:  # noqa: BLE001 - a failed lead must not break an answer
-        logger.warning("SerpApi Google Lens failed (%s)", type(exc).__name__)
+        # The key rides in the query string, so sanitise before logging.
+        detail = str(exc).replace(api_key, "***")[:200] if api_key else ""
+        logger.warning("SerpApi Google Lens failed (%s): %s", type(exc).__name__, detail)
         return None
     if resp.status_code != 200:
-        logger.warning("SerpApi Google Lens HTTP %s", resp.status_code)
+        logger.warning(
+            "SerpApi Google Lens HTTP %s: %s", resp.status_code, _response_error(resp)[:200]
+        )
         return None
     try:
         body = resp.json()
