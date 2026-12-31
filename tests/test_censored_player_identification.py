@@ -662,6 +662,58 @@ async def test_an_empty_vision_reply_falls_through_to_the_next_provider(monkeypa
         await engine.close()
 
 
+def test_bare_player_name_reduces_sentence_answers_to_the_name_only() -> None:
+    bare = AIEngine._bare_player_name
+    assert bare("Bukayo Saka") == "Bukayo Saka"
+    assert bare("Bukayo Saka.") == "Bukayo Saka"
+    assert bare("The player seen in the image is Bukayo Saka.") == "Bukayo Saka"
+    assert bare("The player in the image is Gabriel Martinelli") == "Gabriel Martinelli"
+    assert bare("This is Bukayo Saka, an English footballer.") == "Bukayo Saka"
+    assert bare("Bukayo Saka is the player pictured here.") == "Bukayo Saka"
+    # No plausible name in the text: left alone, never mangled into one.
+    assert bare("I cannot identify a person whose face is hidden.") is None
+    assert bare("") is None
+    assert bare(None) is None
+
+
+@pytest.mark.asyncio
+async def test_fallthrough_sentence_answer_is_posted_as_the_bare_name(monkeypatch) -> None:
+    async def fake_reverse(*_args, **_kwargs):
+        return ReverseImageResult(provider="google_lens", model="google-lens", hits=())
+
+    monkeypatch.setattr(engine_module, "reverse_image_search", fake_reverse)
+
+    calls = {"count": 0}
+
+    async def fake_call(**_kwargs):
+        calls["count"] += 1
+        # First call is the specialist verification (no candidates -> SKIP);
+        # the ordinary fallthrough then answers in a full sentence.
+        if calls["count"] == 1:
+            return "SKIP"
+        return "The player seen in the image is Bukayo Saka."
+
+    engine = AIEngine()
+    engine._call_provider = fake_call  # type: ignore[method-assign]
+    try:
+        res = await engine.answer_question(
+            text="Who is this player?",
+            answer_style="giveaway",
+            primary_provider="groq",
+            primary_model="openai/gpt-oss-20b",
+            fallback_provider="gemini",
+            fallback_model="gemini-3.5-flash-lite",
+            provider_keys={"groq": "k", "gemini": "g"},
+            local_math_enabled=False,
+            player_identification_enabled=True,
+            image=PNG,
+            image_mime="image/png",
+        )
+        assert res.answered and res.answer == "Bukayo Saka"
+    finally:
+        await engine.close()
+
+
 # ---------------------------------------------------------------------------
 # Name shape: teams and headline verbs are not answers
 # ---------------------------------------------------------------------------

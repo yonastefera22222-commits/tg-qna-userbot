@@ -36,6 +36,7 @@ from .providers import (
 )
 from .reverse_image import (
     ReverseImageResult,
+    _proper_name_candidates,
     is_plausible_player_name,
     normalise_person_name,
     probe_reverse_image,
@@ -678,11 +679,16 @@ class AIEngine:
         #     the player path, and arithmetic keeps its instant answer. A miss
         #     here is not a SKIP: it falls through to the ordinary vision
         #     answer below, exactly as before the feature existed.
+        player_name_only = False
         if (
             player_identification_enabled
             and image
             and self._wants_player_identification(caption_text, asked)
         ):
+            # If identification misses and the ordinary vision answer below
+            # takes over, its answer is still reduced to the bare name:
+            # this feature only ever posts a name, never a sentence about one.
+            player_name_only = True
             player_result = await self._identify_censored_player(
                 attempts=attempts,
                 provider_keys=provider_keys,
@@ -756,7 +762,7 @@ class AIEngine:
         if detect_language(text) == "am":
             effective_max_tokens += AMHARIC_TOKEN_HEADROOM
 
-        return await self._run_attempts(
+        result = await self._run_attempts(
             attempts=attempts,
             primary_provider=primary_provider,
             primary_model=primary_model,
@@ -775,6 +781,15 @@ class AIEngine:
             asked_from_image=asked_from_image,
             forex_group=forex_group,
         )
+        if player_name_only and result.answered and result.answer:
+            bare = self._bare_player_name(result.answer)
+            if bare and bare != result.answer:
+                logger.info(
+                    "Censored-player fallthrough answer reduced to the bare name: %r",
+                    result.answer[:80],
+                )
+                result.answer = bare
+        return result
 
     async def _run_attempts(
         self,
@@ -1836,6 +1851,48 @@ class AIEngine:
             return top.name
         return None
 
+    @staticmethod
+    def _bare_player_name(text: str | None) -> str | None:
+        """The bare player name inside a sentence-shaped answer, if any.
+
+        Models answering a who-is-this photo love a full sentence ("The
+        player seen in the image is Bukayo Saka."). For this feature the
+        posted answer must be the name alone, so sentence answers are
+        reduced here; text carrying no plausible name returns ``None``
+        and is left exactly as it was.
+        """
+        cleaned = (text or "").strip().strip("\"`*“”‘’").strip()
+        if cleaned.endswith("."):
+            cleaned = cleaned[:-1].strip()
+        if not cleaned:
+            return None
+        # Already bare only when the WHOLE text is one name run. A sentence
+        # like "This is Bukayo Saka, an English footballer" can look
+        # name-shaped after label cleaning (which truncates at commas), so
+        # plausibility alone is not enough here.
+        if len(cleaned.split()) <= 4 and is_plausible_player_name(cleaned):
+            runs = _proper_name_candidates(cleaned, limit=3)
+            if runs and normalise_person_name(runs[0]) == normalise_person_name(cleaned):
+                return cleaned
+        patterns = (
+            r"(?:is|shows|features|depicts)\s+"
+            r"([A-Z][\w.'’\-]+(?:\s+[A-Z][\w.'’\-]+){0,3})",
+            r"^([A-Z][\w.'’\-]+(?:\s+[A-Z][\w.'’\-]+){0,3})\s+"
+            r"(?:is|plays|celebrates|smiles)\b",
+        )
+        for pattern in patterns:
+            for match in re.finditer(pattern, cleaned):
+                capture = match.group(1).strip(" .,\"'`*")
+                for candidate in _proper_name_candidates(capture, limit=3):
+                    if len(candidate.split()) >= 2 and is_plausible_player_name(candidate):
+                        return candidate
+                if len(capture.split()) >= 2 and is_plausible_player_name(capture):
+                    return capture
+        for candidate in _proper_name_candidates(cleaned, limit=5):
+            if len(candidate.split()) >= 2 and is_plausible_player_name(candidate):
+                return candidate
+        return None
+
     async def _identify_player_with_vision(
         self,
         *,
@@ -1926,8 +1983,9 @@ class AIEngine:
                     return None
                 return (matched.name, provider, vision_model, True)
 
-            if is_plausible_player_name(cleaned):
-                return (cleaned, provider, vision_model, False)
+            bare = self._bare_player_name(cleaned)
+            if bare:
+                return (bare, provider, vision_model, False)
             return None
         return None
 
