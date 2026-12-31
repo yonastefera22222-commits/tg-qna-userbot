@@ -446,7 +446,130 @@ async def test_serpapi_key_probe_uploads_and_searches() -> None:
     try:
         ok, _ms, detail = await engine.test_connection("serpapi_lens", "google-lens", "s" * 32)
         assert ok, detail
-        assert seen == ["/image", "/search.json"]
+        # The blank probe image yields no leads, so the weak first answer
+        # earns the exact-matches retry before the probe reports success.
+        assert seen == ["/image", "/search.json", "/search.json"]
+    finally:
+        await engine.close()
+
+
+@pytest.mark.asyncio
+async def test_serpapi_weak_first_search_retries_exact_matches_and_merges() -> None:
+    search_types: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/image":
+            return httpx.Response(200, json={"image_id": "img-9"})
+        search_type = request.url.params.get("type")
+        search_types.append(str(search_type))
+        if search_type == "exact_matches":
+            return httpx.Response(
+                200,
+                json={
+                    "exact_matches": [
+                        {
+                            "title": "Bukayo Saka - Wikipedia",
+                            "link": "https://en.wikipedia.org/wiki/Bukayo_Saka",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "visual_matches": [
+                    {"title": "Random Stadium Photo", "link": "https://example.com/x"}
+                ]
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        result = await reverse_image_search(
+            PNG, "image/png", {"serpapi_lens": "s" * 32}, client=client
+        )
+    finally:
+        await client.aclose()
+
+    assert result is not None and result.provider == "serpapi_lens"
+    assert "Bukayo Saka" in {hit.name for hit in result.hits}
+    assert search_types == ["all", "exact_matches"]
+
+
+@pytest.mark.asyncio
+async def test_completed_serpapi_search_skips_the_slow_keyless_routes() -> None:
+    urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        urls.append(str(request.url))
+        if request.url.path == "/image":
+            return httpx.Response(200, json={"image_id": "img-5"})
+        return httpx.Response(200, json={"visual_matches": [], "exact_matches": []})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        result = await reverse_image_search(
+            PNG, "image/png", {"serpapi_lens": "s" * 32}, client=client
+        )
+    finally:
+        await client.aclose()
+
+    assert result is not None and result.provider == "serpapi_lens"
+    assert result.hits == ()
+    assert not any("lens.google.com" in url for url in urls)
+    assert not any("yandex.com.tr" in url for url in urls)
+
+
+def test_two_source_consensus_below_the_top_bar_still_answers() -> None:
+    result = ReverseImageResult(
+        provider="serpapi_lens",
+        model="google-lens",
+        hits=(
+            ReverseImageHit("Bukayo Saka", "page_title", evidence="https://example.com/a"),
+            ReverseImageHit("Bukayo Saka", "page_title", evidence="https://example.com/b"),
+            ReverseImageHit("Bukayo Saka", "related_search", evidence="Bukayo Saka"),
+            ReverseImageHit("Gabriel Martinelli", "page_title", evidence="https://example.com/c"),
+        ),
+    )
+    candidates = AIEngine._score_reverse_candidates(result)
+    assert candidates[0].name == "Bukayo Saka"
+    assert candidates[0].score == 8.0  # two page titles (6) + one related (2)
+    assert AIEngine._deterministic_player_name(candidates, result, "", "") == "Bukayo Saka"
+
+
+@pytest.mark.asyncio
+async def test_an_empty_vision_reply_falls_through_to_the_next_provider(monkeypatch) -> None:
+    result = ReverseImageResult(
+        provider="google_vision",
+        model="web-detection",
+        hits=(ReverseImageHit("Bukayo Saka", "web_entity", 0.40, "Bukayo Saka"),),
+    )
+
+    async def fake_reverse(*_args, **_kwargs):
+        return result
+
+    monkeypatch.setattr(engine_module, "reverse_image_search", fake_reverse)
+
+    async def fake_call(**kwargs):
+        return "" if kwargs["provider"] == "groq" else "Bukayo Saka"
+
+    engine = AIEngine()
+    engine._call_provider = fake_call  # type: ignore[method-assign]
+    try:
+        res = await engine.answer_question(
+            text="Who is this player?",
+            answer_style="giveaway",
+            primary_provider="groq",
+            primary_model="openai/gpt-oss-20b",
+            fallback_provider="gemini",
+            fallback_model="gemini-3.5-flash-lite",
+            provider_keys={"groq": "k", "gemini": "g", "google_vision": "AIza" + "x" * 35},
+            local_math_enabled=False,
+            player_identification_enabled=True,
+            image=PNG,
+            image_mime="image/png",
+        )
+        assert res.answered and res.answer == "Bukayo Saka"
     finally:
         await engine.close()
 

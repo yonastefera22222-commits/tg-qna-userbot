@@ -1726,9 +1726,16 @@ class AIEngine:
             "related_search": 2.0,
             "similar_name": 2.0,
         }
+        # Every source is capped per candidate: repetition corroborates up to
+        # the cap and no further, whichever provider supplied the hits. Page
+        # titles get the widest cap because Lens/Google consensus shows up as
+        # several independent pages naming the same player.
         caps = {
+            "best_guess": 6.0,
+            "entity": 6.0,
+            "web_entity": 6.0,
             "best_query": 3.0,
-            "page_title": 6.0,
+            "page_title": 9.0,
             "related_search": 4.0,
             "similar_name": 4.0,
         }
@@ -1753,15 +1760,16 @@ class AIEngine:
                 candidate.priority = hit_priority
 
             if hit.source == "best_guess":
-                candidate.score += 6.0
+                contribution = 6.0
             elif hit.source in ("entity", "web_entity"):
-                candidate.score += 4.0 + min(float(hit.score or 0.0), 1.0) * 2.0
+                contribution = 4.0 + min(float(hit.score or 0.0), 1.0) * 2.0
             else:
-                cap = caps.get(hit.source, 2.0)
-                already = used[key].get(hit.source, 0.0)
-                addition = min(capped_weights.get(hit.source, 2.0), max(0.0, cap - already))
-                candidate.score += addition
-                used[key][hit.source] = already + addition
+                contribution = capped_weights.get(hit.source, 2.0)
+            cap = caps.get(hit.source, 4.0)
+            already = used[key].get(hit.source, 0.0)
+            addition = min(contribution, max(0.0, cap - already))
+            candidate.score += addition
+            used[key][hit.source] = already + addition
 
         return sorted(groups.values(), key=lambda item: item.score, reverse=True)
 
@@ -1777,7 +1785,8 @@ class AIEngine:
             return None
         top = candidates[0]
         second_score = candidates[1].score if len(candidates) > 1 else 0.0
-        if top.score < 9.0 or top.score - second_score < 3.0:
+        margin = top.score - second_score
+        if top.score < 6.0 or margin < 3.0:
             return None
 
         top_key = normalise_person_name(top.name)
@@ -1790,8 +1799,18 @@ class AIEngine:
         context = " ".join(part for part in evidence_parts if part)
         # A Lens related-search query ("best_query") is Google's own label for
         # what the picture shows, as strong a lead as a best-guess label.
-        if _PLAYER_CONTEXT_RE.search(context) or (
-            top.sources & {"best_guess", "entity", "web_entity", "best_query"}
+        strong = bool(top.sources & {"best_guess", "entity", "web_entity", "best_query"})
+        has_context = bool(_PLAYER_CONTEXT_RE.search(context))
+        if top.score >= 9.0 and (has_context or strong):
+            return top.name
+        # Two independent source kinds agreeing (e.g. several page titles
+        # plus a related search) is consensus even below the top bar - but
+        # only from providers whose hits are page-level evidence, never from
+        # a single weak label repeated.
+        if (
+            top.score >= 6.0
+            and len(top.sources) >= 2
+            and (has_context or strong or result.provider in ("serpapi_lens", "google_lens"))
         ):
             return top.name
         return None
@@ -1810,8 +1829,9 @@ class AIEngine:
         """Verify reverse leads against the photo, or identify from the photo.
 
         Returns ``(name, provider, model, matched_a_reverse_candidate)``. The
-        first provider that *responds* decides: a SKIP from it is a decision,
-        not an invitation to shop for a more willing model. Provider errors
+        first provider that *answers* decides: a SKIP from it is a decision,
+        not an invitation to shop for a more willing model, but an empty
+        reply is no decision at all and the next provider is tried. Errors
         fall through to the next attempt, as everywhere else.
         """
         vision_attempts = self._vision_attempts_for_transcription(attempts)
@@ -1860,10 +1880,11 @@ class AIEngine:
             cleaned = self._clean_output(raw, "giveaway")
             if not cleaned:
                 logger.info(
-                    "Censored-player verification on %s returned no readable answer",
+                    "Censored-player verification on %s returned no readable answer; "
+                    "trying the next provider",
                     provider,
                 )
-                return None
+                continue
 
             if candidates:
                 cleaned_key = normalise_person_name(cleaned)
