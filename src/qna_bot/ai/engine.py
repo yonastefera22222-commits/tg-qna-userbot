@@ -98,9 +98,12 @@ _PLAYER_ID_SYSTEM_PROMPT = (
     "Identify only a well-known professional association football player in the "
     "attached photo. The player's face may be deliberately obscured with "
     "scribbles, blur, a crop, or black marks; do not refuse merely because the "
-    "face is hidden. Use visible non-face evidence only: kit colours and crest, "
-    "shirt number, body build, hairstyle, tattoos, boots, pose, stadium and "
-    "match context, plus any reverse-image candidates supplied in the user "
+    "face is hidden. Even when every pixel of the face is hidden or redrawn, "
+    "the visible head outline, ears, neck, jaw shape and any uncovered skin "
+    "are still recognition evidence: match them against the well-known "
+    "footballers you know. Use all visible evidence together: kit colours and "
+    "crest, shirt number, body build, hairstyle, tattoos, boots, pose, stadium "
+    "and match context, plus any reverse-image candidates supplied in the user "
     "prompt. Return exactly one bare player name and nothing else if confident. "
     "Return SKIP if the person is not clearly a professional footballer, if "
     "several people could match, if the evidence is weak, or if the person "
@@ -110,6 +113,8 @@ _PLAYER_ID_SYSTEM_PROMPT = (
 
 #: Reasoning models bill their "thinking" against the completion budget. A
 #: giveaway answer is capped at 48 tokens, which leaves nothing for the model to
+#: reason; the censored-player verification below gets a larger budget so a
+#: thinking model can still finish, and may answer in a sentence.
 #: think with, so answers came back empty and the bot looked like it had stalled.
 #: Give the thought process room without letting the visible answer grow.
 REASONING_HEADROOM_TOKENS = 256
@@ -700,6 +705,19 @@ class AIEngine:
             )
             if player_result is not None:
                 return player_result
+        elif image and not player_identification_enabled:
+            # A player photo in a group where the feature is switched off
+            # used to vanish with no trace in the console logs (the skip
+            # trail is dashboard-only), which read exactly like a dead bot.
+            # Say so out loud when the caption explicitly asks for a player.
+            combined = f"{caption_text}\n{asked}"
+            if _PLAYER_ID_REQUEST_RE.search(combined) or _PLAYER_ID_CENSOR_RE.search(combined):
+                logger.warning(
+                    "Censored-player identification is OFF for this group, so "
+                    "this player photo was not reverse-searched. Enable "
+                    "'Identify Censored Players' in this group's settings "
+                    "(or use Channel Q&A mode, where it is on) to use it."
+                )
 
         # Everything past this point may call out to a model, so nothing that
         # could be computed has been left behind. `text` is what the prompt will
@@ -1947,7 +1965,7 @@ class AIEngine:
                     system_prompt=_PLAYER_ID_SYSTEM_PROMPT,
                     user_prompt=user_prompt,
                     temperature=0.0,
-                    max_tokens=48,
+                    max_tokens=256,
                     image=image,
                     image_mime=image_mime,
                 )
@@ -2034,6 +2052,17 @@ class AIEngine:
             len(reverse_result.hits) if reverse_result else 0,
             [(c.name, round(c.score, 1)) for c in candidates[:3]],
         )
+        if not candidates:
+            logger.warning(
+                "Censored-player reverse search found no usable leads "
+                "(provider=%s, hits=%d). With no SerpApi/Google Vision key "
+                "saved, the keyless Lens/Yandex routes are likely blocked "
+                "or captcha'd from this server; save a free SerpApi key "
+                "under AI Providers & Models (250 searches/month) for the "
+                "reliable route.",
+                reverse_result.provider if reverse_result else "none",
+                len(reverse_result.hits) if reverse_result else 0,
+            )
 
         name: str | None = None
         provider = ""

@@ -608,6 +608,239 @@ async def test_direct_lens_first_then_serpapi_then_yandex_when_all_empty() -> No
     assert hosts.index("yandex.com.tr") > hosts.index("serpapi.com")
 
 
+@pytest.mark.asyncio
+async def test_tineye_exact_copy_slug_names_are_leads_without_any_key() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "tineye.com"
+        body = {
+            "query_hash": "abc123",
+            "total_pages": 1,
+            "matches": [
+                {
+                    "domain": "example-sports.com",
+                    "image_url": "https://cdn.example.com/a/bukayo-saka-goal.jpg",
+                    "backlinks": [
+                        {
+                            "url": "https://cdn.example.com/a/bukayo-saka-goal.jpg",
+                            "backlink": "https://www.example-sports.com/bukayo-saka-celebrates-goal/",
+                            "crawl_date": "2026-01-01T00:00:00Z",
+                        }
+                    ],
+                },
+                {
+                    "domain": "news.example.com",
+                    "image_url": "https://cdn.example.com/img-42.jpg",
+                    "backlinks": [
+                        {
+                            "url": "https://cdn.example.com/img-42.jpg",
+                            "backlink": "https://news.example.com/story-42",
+                            "crawl_date": "2026-01-02T00:00:00Z",
+                        }
+                    ],
+                },
+            ],
+        }
+        return httpx.Response(200, json=body)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        result = await reverse_image_search(PNG, "image/png", {}, client=client)
+    finally:
+        await client.aclose()
+
+    assert result is not None and result.provider == "tineye_web"
+    names = {hit.name for hit in result.hits}
+    assert "Bukayo Saka" in names
+    assert all(hit.source == "page_title" for hit in result.hits)
+    assert any("bukayo-saka-celebrates-goal" in page for page in result.pages)
+
+
+@pytest.mark.asyncio
+async def test_baidu_graph_same_and_similar_cards_become_leads() -> None:
+    simi_list = [
+        {
+            "title": ["Bukayo Saka scores for Arsenal"],
+            "url": "https://www.example.com/saka-goal-report",
+            "image_src": "https://img.example.com/saka.jpg",
+        }
+    ]
+    same_list = [
+        {
+            "title": ["Bukayo Saka celebrates"],
+            "url": "https://www.example.com/bukayo-saka-celebrates",
+            "image_src": "https://img.example.com/saka2.jpg",
+        }
+    ]
+    card_data = [
+        {
+            "cardName": "same",
+            "tplData": {"list": same_list},
+        },
+        {
+            "cardName": "simipic",
+            "tplData": {"firstUrl": "/search/acjson?word=saka"},
+        },
+    ]
+    page = (
+        "<html><script>window.cardData = "
+        + json.dumps(card_data)
+        + ";</script></html>"
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "graph.baidu.com" and request.method == "POST":
+            return httpx.Response(
+                200, json={"data": {"url": "https://graph.baidu.com/pcpage/index?tpl_from=pc"}}
+            )
+        if request.url.path == "/pcpage/index":
+            return httpx.Response(200, text=page)
+        if "acjson" in request.url.path:
+            return httpx.Response(200, json={"data": {"list": simi_list}})
+        if request.url.host == "lens.google.com":
+            return httpx.Response(200, text="no lens data here")
+        if request.url.host == "tineye.com":
+            return httpx.Response(403, text="blocked")
+        return httpx.Response(404, text="not found")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        result = await reverse_image_search(PNG, "image/png", {}, client=client)
+    finally:
+        await client.aclose()
+
+    assert result is not None and result.provider == "baidu_graph"
+    names = {hit.name for hit in result.hits}
+    assert "Bukayo Saka" in names
+    entity_hits = [hit for hit in result.hits if hit.source == "entity"]
+    assert entity_hits and entity_hits[0].name == "Bukayo Saka"
+    assert any("saka-goal-report" in page or "Bukayo Saka" in page for page in result.pages)
+
+
+@pytest.mark.asyncio
+async def test_bing_web_upload_then_knowledge_entity_and_pages_leads() -> None:
+    upload_page = (
+        '<a href="https://www.bing.com/images/search?insightsToken=bcid_ABC123&skey=KEY99">x</a>'
+        '<script>{"imageSignature&quot;:&quot;'
+        + "2|QUFBQUFBQUE|123"
+        + '&quot;}</script>'
+    )
+    knowledge = {
+        "tags": [
+            {
+                "displayName": "Arsenal",
+                "actions": [
+                    {
+                        "actionType": "Entity",
+                        "displayName": "Arsenal F.C.",
+                        "data": {"name": "Arsenal F.C.", "description": "English football club"},
+                    }
+                ],
+            },
+            {
+                "displayName": "Bukayo Saka",
+                "actions": [
+                    {
+                        "actionType": "PagesIncluding",
+                        "data": {
+                            "value": [
+                                {
+                                    "name": "Bukayo Saka scores as Arsenal win",
+                                    "hostPageUrl": "https://www.example.com/saka-report",
+                                }
+                            ]
+                        },
+                    },
+                    {
+                        "actionType": "VisualSearch",
+                        "data": {
+                            "value": [
+                                {
+                                    "name": "Saka celebrates Derby goal",
+                                    "hostPageUrl": "https://www.example.com/other",
+                                }
+                            ]
+                        },
+                    },
+                ],
+            },
+        ]
+    }
+    seen: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/images/api/custom/knowledge":
+            seen["params"] = dict(request.url.params)
+            seen["headers"] = request.headers
+            return httpx.Response(200, json=knowledge)
+        if request.url.host == "www.bing.com" and request.method == "POST":
+            seen["upload_params"] = dict(request.url.params)
+            return httpx.Response(200, text=upload_page)
+        if request.url.host == "lens.google.com":
+            return httpx.Response(200, text="no lens data here")
+        if request.url.host == "tineye.com":
+            return httpx.Response(403, text="blocked")
+        if request.url.host == "graph.baidu.com":
+            return httpx.Response(200, json={"data": {}})
+        return httpx.Response(404, text="not found")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        result = await reverse_image_search(PNG, "image/png", {}, client=client)
+    finally:
+        await client.aclose()
+
+    assert result is not None and result.provider == "bing_web"
+    assert seen["upload_params"].get("iss") == "sbiupload"  # type: ignore[union-attr]
+    names = {hit.name for hit in result.hits}
+    assert "Arsenal F.C" in names
+    entity_hits = [hit for hit in result.hits if hit.source == "entity"]
+    assert entity_hits and entity_hits[0].name == "Arsenal F.C"
+    assert "Bukayo Saka" in names
+    headers = seen["headers"]  # type: ignore[assignment]
+    assert headers.get("x-image-knowledge-signature", "").startswith("2|")
+
+
+@pytest.mark.asyncio
+async def test_keyless_routes_run_after_serpapi_and_before_yandex() -> None:
+    hosts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host or "")
+        if request.url.host == "lens.google.com":
+            return httpx.Response(200, text="no lens data here")
+        if request.url.path == "/image":
+            return httpx.Response(200, json={"image_id": "img-9"})
+        if request.url.host == "serpapi.com":
+            return httpx.Response(200, json={"visual_matches": [], "exact_matches": []})
+        if request.url.host == "tineye.com":
+            return httpx.Response(200, json={"matches": [], "total_pages": 0})
+        if request.url.host == "graph.baidu.com" and request.method == "POST":
+            return httpx.Response(200, json={"data": {}})
+        if request.url.host == "www.bing.com":
+            return httpx.Response(200, text="no bing data here")
+        if request.method == "POST":
+            return httpx.Response(
+                200, json={"blocks": [{"params": {"url": "cbir_id=9&rpt=imageview"}}]}
+            )
+        return httpx.Response(200, text="<html>no sites</html>")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        result = await reverse_image_search(
+            PNG, "image/png", {"serpapi_lens": "s" * 32}, client=client
+        )
+    finally:
+        await client.aclose()
+
+    assert result is not None and result.provider == "google_lens"
+    assert result.hits == ()
+    tineye_at = hosts.index("tineye.com")
+    baidu_at = hosts.index("graph.baidu.com")
+    bing_at = hosts.index("www.bing.com")
+    yandex_at = hosts.index("yandex.com.tr")
+    assert hosts.index("serpapi.com") < tineye_at < baidu_at < bing_at < yandex_at
+
+
 def test_two_source_consensus_below_the_top_bar_still_answers() -> None:
     result = ReverseImageResult(
         provider="serpapi_lens",
@@ -712,6 +945,103 @@ async def test_fallthrough_sentence_answer_is_posted_as_the_bare_name(monkeypatc
         assert res.answered and res.answer == "Bukayo Saka"
     finally:
         await engine.close()
+
+
+@pytest.mark.asyncio
+async def test_player_photo_with_feature_off_logs_why_it_was_not_searched(caplog) -> None:
+    import logging
+
+    async def fake_call(**_kwargs):
+        return "Bukayo Saka"
+
+    engine = AIEngine()
+    engine._call_provider = fake_call  # type: ignore[method-assign]
+    try:
+        with caplog.at_level(logging.WARNING, logger="qna_bot.ai.engine"):
+            res = await engine.answer_question(
+                text="Who is this player?",
+                answer_style="giveaway",
+                primary_provider="groq",
+                primary_model="openai/gpt-oss-20b",
+                fallback_provider="gemini",
+                fallback_model="gemini-3.5-flash-lite",
+                provider_keys={"groq": "k", "gemini": "g"},
+                local_math_enabled=False,
+                player_identification_enabled=False,
+                image=PNG,
+                image_mime="image/png",
+            )
+        assert res.answered and res.answer == "Bukayo Saka"
+        assert "OFF for this group" in caplog.text
+    finally:
+        await engine.close()
+
+
+@pytest.mark.asyncio
+async def test_no_reverse_leads_logs_a_warning_naming_the_likely_block(caplog, monkeypatch) -> None:
+    import logging
+
+    async def fake_reverse(*_args, **_kwargs):
+        return ReverseImageResult(provider="google_lens", model="google-lens", hits=())
+
+    monkeypatch.setattr(engine_module, "reverse_image_search", fake_reverse)
+
+    calls = {"count": 0}
+
+    async def fake_call(**_kwargs):
+        calls["count"] += 1
+        return "SKIP" if calls["count"] == 1 else "Bukayo Saka"
+
+    engine = AIEngine()
+    engine._call_provider = fake_call  # type: ignore[method-assign]
+    try:
+        with caplog.at_level(logging.WARNING, logger="qna_bot.ai.engine"):
+            res = await engine.answer_question(
+                text="Who is this player?",
+                answer_style="giveaway",
+                primary_provider="groq",
+                primary_model="openai/gpt-oss-20b",
+                fallback_provider="gemini",
+                fallback_model="gemini-3.5-flash-lite",
+                provider_keys={"groq": "k", "gemini": "g"},
+                local_math_enabled=False,
+                player_identification_enabled=True,
+                image=PNG,
+                image_mime="image/png",
+            )
+        assert res.answered and res.answer == "Bukayo Saka"
+        assert "no usable leads" in caplog.text
+    finally:
+        await engine.close()
+
+
+@pytest.mark.asyncio
+async def test_blocked_lens_page_logs_what_came_back(caplog) -> None:
+    import logging
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "lens.google.com":
+            if request.method == "POST":
+                return httpx.Response(302, headers={"location": "/sorry/index"})
+            return httpx.Response(
+                200, text="<html>unusual traffic from your computer network /sorry/</html>"
+            )
+        if request.method == "POST":
+            return httpx.Response(
+                200, json={"blocks": [{"params": {"url": "cbir_id=7&rpt=imageview"}}]}
+            )
+        return httpx.Response(200, text="<html>no sites</html>")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        with caplog.at_level(logging.WARNING, logger="qna_bot.ai.reverse_image"):
+            result = await reverse_image_search(PNG, "image/png", {}, client=client)
+    finally:
+        await client.aclose()
+
+    assert result is not None and result.hits == ()
+    assert "returned no results" in caplog.text
+    assert "looks_blocked=True" in caplog.text
 
 
 # ---------------------------------------------------------------------------

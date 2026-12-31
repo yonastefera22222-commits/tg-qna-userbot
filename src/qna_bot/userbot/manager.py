@@ -1227,6 +1227,10 @@ class UserbotManager:
                     # largest size rather than losing the photo.
                     data = await source.download_media(file=bytes)
             if not data:
+                logger.warning(
+                    "Photo download returned no bytes for a message that "
+                    "carries an image; the photo question cannot be answered"
+                )
                 return None, mime
             payload = bytes(data)
             if len(payload) > self.MAX_IMAGE_BYTES:
@@ -1250,6 +1254,10 @@ class UserbotManager:
                 "at": time.strftime("%H:%M:%S"),
             }
         )
+        # The trail above is dashboard-only, so a message dropped here left
+        # nothing in the console logs at all - indistinguishable from a dead
+        # bot when the owner goes looking. Mirror it at debug level.
+        logger.debug("Message decision %s: %s", outcome, detail)
 
     @property
     def recent_decisions(self) -> list[dict[str, object]]:
