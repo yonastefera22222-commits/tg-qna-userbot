@@ -460,6 +460,8 @@ def test_plausible_player_names_reject_teams_and_headline_words() -> None:
     assert is_plausible_player_name("Bukayo Saka")
     assert is_plausible_player_name("Virgil van Dijk")
     assert is_plausible_player_name("Trent Alexander-Arnold")
+    # Page-title suffixes are stripped before the shape check.
+    assert is_plausible_player_name("Bukayo Saka - Wikipedia")
     assert not is_plausible_player_name("Arsenal")
     assert not is_plausible_player_name("Premier League")
     assert not is_plausible_player_name("Saka Celebrates")
@@ -521,6 +523,71 @@ async def test_engine_answers_from_consensus_reverse_hits_without_a_chat_call(mo
         res2 = await engine.answer_question(**kwargs)
         assert res2.answer == "Bukayo Saka"
         assert calls["reverse"] == 1
+    finally:
+        await engine.close()
+
+
+@pytest.mark.asyncio
+async def test_serpapi_consensus_answers_without_a_vision_call(monkeypatch) -> None:
+    """The real SerpApi shape: suffixed page titles + a related-search query.
+
+    Titles like "Bukayo Saka - Wikipedia" must collapse onto the same
+   candidate, or the consensus fragments and nothing reaches the bar.
+    """
+    from qna_bot.ai.reverse_image import _parse_serpapi_lens
+
+    parsed = _parse_serpapi_lens(
+        {
+            "visual_matches": [
+                {
+                    "position": 1,
+                    "title": "Bukayo Saka - Wikipedia",
+                    "link": "https://en.wikipedia.org/wiki/Bukayo_Saka",
+                    "source": "Wikipedia",
+                    "exact_matches": True,
+                },
+                {
+                    "position": 2,
+                    "title": "Bukayo Saka | Fandom",
+                    "link": "https://example.com/saka",
+                },
+                {
+                    "position": 3,
+                    "title": "Bukayo Saka celebrates for Arsenal",
+                    "link": "https://example.com/arsenal",
+                },
+            ],
+            "related_content": [
+                {"query": "Bukayo Saka", "link": "https://lens.google.com/search?q=Bukayo+Saka"}
+            ],
+        }
+    )
+
+    async def fake_reverse(*_args, **_kwargs):
+        return parsed
+
+    monkeypatch.setattr(engine_module, "reverse_image_search", fake_reverse)
+
+    engine = AIEngine()
+
+    async def boom(**_kwargs):
+        raise AssertionError("a SerpApi consensus must not need a vision call")
+
+    engine._call_provider = boom  # type: ignore[method-assign]
+    try:
+        res = await engine.answer_question(
+            text="Who is this player?",
+            answer_style="giveaway",
+            primary_provider="groq",
+            primary_model="openai/gpt-oss-20b",
+            provider_keys={"groq": "k", "serpapi_lens": "s" * 32},
+            local_math_enabled=False,
+            player_identification_enabled=True,
+            image=PNG,
+            image_mime="image/png",
+        )
+        assert res.answered and res.answer == "Bukayo Saka"
+        assert res.provider == "serpapi_lens"
     finally:
         await engine.close()
 
