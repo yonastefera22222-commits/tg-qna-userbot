@@ -1715,6 +1715,7 @@ class AIEngine:
             "best_guess": 0,
             "entity": 1,
             "web_entity": 1,
+            "lens_ai": 1,
             "best_query": 2,
             "page_title": 3,
             "similar_name": 4,
@@ -1734,6 +1735,7 @@ class AIEngine:
             "best_guess": 6.0,
             "entity": 6.0,
             "web_entity": 6.0,
+            "lens_ai": 6.0,
             "best_query": 3.0,
             "page_title": 9.0,
             "related_search": 4.0,
@@ -1761,7 +1763,7 @@ class AIEngine:
 
             if hit.source == "best_guess":
                 contribution = 6.0
-            elif hit.source in ("entity", "web_entity"):
+            elif hit.source in ("entity", "web_entity", "lens_ai"):
                 contribution = 4.0 + min(float(hit.score or 0.0), 1.0) * 2.0
             else:
                 contribution = capped_weights.get(hit.source, 2.0)
@@ -1786,7 +1788,7 @@ class AIEngine:
         top = candidates[0]
         second_score = candidates[1].score if len(candidates) > 1 else 0.0
         margin = top.score - second_score
-        if top.score < 6.0 or margin < 3.0:
+        if margin < 3.0:
             return None
 
         top_key = normalise_person_name(top.name)
@@ -1797,9 +1799,28 @@ class AIEngine:
             if normalise_person_name(hit.name) == top_key
         )
         context = " ".join(part for part in evidence_parts if part)
+        # Lens's AI answer explicitly naming the subject ("This image shows
+        # X, an English footballer...") is Google's identification of the
+        # picture, not a page title repeating a name - and it is often the
+        # ONLY usable lead a keyless search returns, so it answers on its
+        # own when its sentence carries football context and no rival
+        # candidate is close (the margin check above already passed).
+        # Vague AI text without that context still goes to the vision check.
+        if "lens_ai" in top.sources:
+            ai_evidence = " ".join(
+                hit.evidence
+                for hit in result.hits
+                if hit.source == "lens_ai" and normalise_person_name(hit.name) == top_key
+            )
+            if _PLAYER_CONTEXT_RE.search(ai_evidence):
+                return top.name
+        if top.score < 6.0:
+            return None
         # A Lens related-search query ("best_query") is Google's own label for
         # what the picture shows, as strong a lead as a best-guess label.
-        strong = bool(top.sources & {"best_guess", "entity", "web_entity", "best_query"})
+        strong = bool(
+            top.sources & {"best_guess", "entity", "web_entity", "lens_ai", "best_query"}
+        )
         has_context = bool(_PLAYER_CONTEXT_RE.search(context))
         if top.score >= 9.0 and (has_context or strong):
             return top.name
