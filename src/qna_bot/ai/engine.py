@@ -700,6 +700,19 @@ class AIEngine:
             )
             if player_result is not None:
                 return player_result
+        elif image and not player_identification_enabled:
+            # A player photo in a group where the feature is switched off
+            # used to vanish with no trace in the console logs (the skip
+            # trail is dashboard-only), which read exactly like a dead bot.
+            # Say so out loud when the caption explicitly asks for a player.
+            combined = f"{caption_text}\n{asked}"
+            if _PLAYER_ID_REQUEST_RE.search(combined) or _PLAYER_ID_CENSOR_RE.search(combined):
+                logger.warning(
+                    "Censored-player identification is OFF for this group, so "
+                    "this player photo was not reverse-searched. Enable "
+                    "'Identify Censored Players' in this group's settings "
+                    "(or use Channel Q&A mode, where it is on) to use it."
+                )
 
         # Everything past this point may call out to a model, so nothing that
         # could be computed has been left behind. `text` is what the prompt will
@@ -2034,6 +2047,17 @@ class AIEngine:
             len(reverse_result.hits) if reverse_result else 0,
             [(c.name, round(c.score, 1)) for c in candidates[:3]],
         )
+        if not candidates:
+            logger.warning(
+                "Censored-player reverse search found no usable leads "
+                "(provider=%s, hits=%d). With no SerpApi/Google Vision key "
+                "saved, the keyless Lens/Yandex routes are likely blocked "
+                "or captcha'd from this server; save a free SerpApi key "
+                "under AI Providers & Models (250 searches/month) for the "
+                "reliable route.",
+                reverse_result.provider if reverse_result else "none",
+                len(reverse_result.hits) if reverse_result else 0,
+            )
 
         name: str | None = None
         provider = ""

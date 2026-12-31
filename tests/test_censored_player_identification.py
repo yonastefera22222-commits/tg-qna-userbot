@@ -714,6 +714,103 @@ async def test_fallthrough_sentence_answer_is_posted_as_the_bare_name(monkeypatc
         await engine.close()
 
 
+@pytest.mark.asyncio
+async def test_player_photo_with_feature_off_logs_why_it_was_not_searched(caplog) -> None:
+    import logging
+
+    async def fake_call(**_kwargs):
+        return "Bukayo Saka"
+
+    engine = AIEngine()
+    engine._call_provider = fake_call  # type: ignore[method-assign]
+    try:
+        with caplog.at_level(logging.WARNING, logger="qna_bot.ai.engine"):
+            res = await engine.answer_question(
+                text="Who is this player?",
+                answer_style="giveaway",
+                primary_provider="groq",
+                primary_model="openai/gpt-oss-20b",
+                fallback_provider="gemini",
+                fallback_model="gemini-3.5-flash-lite",
+                provider_keys={"groq": "k", "gemini": "g"},
+                local_math_enabled=False,
+                player_identification_enabled=False,
+                image=PNG,
+                image_mime="image/png",
+            )
+        assert res.answered and res.answer == "Bukayo Saka"
+        assert "OFF for this group" in caplog.text
+    finally:
+        await engine.close()
+
+
+@pytest.mark.asyncio
+async def test_no_reverse_leads_logs_a_warning_naming_the_likely_block(caplog, monkeypatch) -> None:
+    import logging
+
+    async def fake_reverse(*_args, **_kwargs):
+        return ReverseImageResult(provider="google_lens", model="google-lens", hits=())
+
+    monkeypatch.setattr(engine_module, "reverse_image_search", fake_reverse)
+
+    calls = {"count": 0}
+
+    async def fake_call(**_kwargs):
+        calls["count"] += 1
+        return "SKIP" if calls["count"] == 1 else "Bukayo Saka"
+
+    engine = AIEngine()
+    engine._call_provider = fake_call  # type: ignore[method-assign]
+    try:
+        with caplog.at_level(logging.WARNING, logger="qna_bot.ai.engine"):
+            res = await engine.answer_question(
+                text="Who is this player?",
+                answer_style="giveaway",
+                primary_provider="groq",
+                primary_model="openai/gpt-oss-20b",
+                fallback_provider="gemini",
+                fallback_model="gemini-3.5-flash-lite",
+                provider_keys={"groq": "k", "gemini": "g"},
+                local_math_enabled=False,
+                player_identification_enabled=True,
+                image=PNG,
+                image_mime="image/png",
+            )
+        assert res.answered and res.answer == "Bukayo Saka"
+        assert "no usable leads" in caplog.text
+    finally:
+        await engine.close()
+
+
+@pytest.mark.asyncio
+async def test_blocked_lens_page_logs_what_came_back(caplog) -> None:
+    import logging
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "lens.google.com":
+            if request.method == "POST":
+                return httpx.Response(302, headers={"location": "/sorry/index"})
+            return httpx.Response(
+                200, text="<html>unusual traffic from your computer network /sorry/</html>"
+            )
+        if request.method == "POST":
+            return httpx.Response(
+                200, json={"blocks": [{"params": {"url": "cbir_id=7&rpt=imageview"}}]}
+            )
+        return httpx.Response(200, text="<html>no sites</html>")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        with caplog.at_level(logging.WARNING, logger="qna_bot.ai.reverse_image"):
+            result = await reverse_image_search(PNG, "image/png", {}, client=client)
+    finally:
+        await client.aclose()
+
+    assert result is not None and result.hits == ()
+    assert "returned no results" in caplog.text
+    assert "looks_blocked=True" in caplog.text
+
+
 # ---------------------------------------------------------------------------
 # Name shape: teams and headline verbs are not answers
 # ---------------------------------------------------------------------------

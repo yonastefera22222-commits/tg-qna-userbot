@@ -46,10 +46,11 @@ import io
 import json
 import logging
 import re
+import time
 import unicodedata
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import parse_qs, quote, urljoin
+from urllib.parse import parse_qs, quote, urljoin, urlparse
 
 import httpx
 
@@ -717,9 +718,20 @@ async def _google_lens_search(
         "Cookie": "CONSENT=YES+",
     }
     try:
+        # ep/st/vpw/vph are the parameters the real Lens web upload sends
+        # (upload-by-bytes entry point, start time, viewport); a bare form
+        # POST is increasingly answered with an interstitial instead of
+        # results, which used to parse as a silent "no match".
         resp = await client.post(
             GOOGLE_LENS_UPLOAD_URL,
-            params={"hl": "en", "gl": "us"},
+            params={
+                "hl": "en",
+                "gl": "us",
+                "ep": "fntpubb",
+                "st": str(int(time.time() * 1000)),
+                "vpw": "1920",
+                "vph": "1080",
+            },
             files={"encoded_image": (filename, image, mime or "image/jpeg")},
             data={"image_content": ""},
             headers=headers,
@@ -742,12 +754,38 @@ async def _google_lens_search(
     if resp.status_code != 200:
         logger.warning("Google Lens direct upload HTTP %s", resp.status_code)
         return None
-    if "/sorry/" in str(resp.url) or "unusual traffic" in (resp.text or "")[:20000].lower():
-        logger.warning(
-            "Google Lens direct upload appears captcha-blocked from this "
-            "address; the keyless route cannot answer from here"
+    result = _parse_google_lens_html(resp.text)
+    if not result.hits and not result.labels:
+        # An empty parse is ambiguous - a genuine no-match, a captcha/sorry
+        # page, a consent interstitial, or a JS-required shell all look the
+        # same to the parser. Name the shape in the log so a blocked keyless
+        # route is diagnosable instead of silent. Query strings are dropped:
+        # they can carry per-request tokens.
+        final = urlparse(str(resp.url))
+        lowered = (resp.text or "")[:50000].lower()
+        blocked = any(
+            marker in lowered
+            for marker in (
+                "/sorry/",
+                "unusual traffic",
+                "captcha",
+                "consent.google",
+                "enablejs",
+                "enable javascript",
+            )
         )
-    return _parse_google_lens_html(resp.text)
+        logger.warning(
+            "Google Lens direct upload returned no results (status=%s, "
+            "final=https://%s%s, page=%d chars, looks_blocked=%s); from a "
+            "hosted server this almost always means Google blocked the "
+            "keyless upload - the reliable free route then needs a SerpApi key",
+            resp.status_code,
+            final.netloc,
+            final.path,
+            len(resp.text or ""),
+            blocked,
+        )
+    return result
 
 
 def _yandex_cbir_id(body: Any) -> str:
