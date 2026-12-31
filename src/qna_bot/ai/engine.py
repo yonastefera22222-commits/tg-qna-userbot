@@ -36,6 +36,7 @@ from .providers import (
 )
 from .reverse_image import (
     ReverseImageResult,
+    _proper_name_candidates,
     is_plausible_player_name,
     normalise_person_name,
     probe_reverse_image,
@@ -678,11 +679,16 @@ class AIEngine:
         #     the player path, and arithmetic keeps its instant answer. A miss
         #     here is not a SKIP: it falls through to the ordinary vision
         #     answer below, exactly as before the feature existed.
+        player_name_only = False
         if (
             player_identification_enabled
             and image
             and self._wants_player_identification(caption_text, asked)
         ):
+            # If identification misses and the ordinary vision answer below
+            # takes over, its answer is still reduced to the bare name:
+            # this feature only ever posts a name, never a sentence about one.
+            player_name_only = True
             player_result = await self._identify_censored_player(
                 attempts=attempts,
                 provider_keys=provider_keys,
@@ -756,7 +762,7 @@ class AIEngine:
         if detect_language(text) == "am":
             effective_max_tokens += AMHARIC_TOKEN_HEADROOM
 
-        return await self._run_attempts(
+        result = await self._run_attempts(
             attempts=attempts,
             primary_provider=primary_provider,
             primary_model=primary_model,
@@ -775,6 +781,15 @@ class AIEngine:
             asked_from_image=asked_from_image,
             forex_group=forex_group,
         )
+        if player_name_only and result.answered and result.answer:
+            bare = self._bare_player_name(result.answer)
+            if bare and bare != result.answer:
+                logger.info(
+                    "Censored-player fallthrough answer reduced to the bare name: %r",
+                    result.answer[:80],
+                )
+                result.answer = bare
+        return result
 
     async def _run_attempts(
         self,
@@ -1715,6 +1730,7 @@ class AIEngine:
             "best_guess": 0,
             "entity": 1,
             "web_entity": 1,
+            "lens_ai": 1,
             "best_query": 2,
             "page_title": 3,
             "similar_name": 4,
@@ -1734,6 +1750,7 @@ class AIEngine:
             "best_guess": 6.0,
             "entity": 6.0,
             "web_entity": 6.0,
+            "lens_ai": 6.0,
             "best_query": 3.0,
             "page_title": 9.0,
             "related_search": 4.0,
@@ -1761,7 +1778,7 @@ class AIEngine:
 
             if hit.source == "best_guess":
                 contribution = 6.0
-            elif hit.source in ("entity", "web_entity"):
+            elif hit.source in ("entity", "web_entity", "lens_ai"):
                 contribution = 4.0 + min(float(hit.score or 0.0), 1.0) * 2.0
             else:
                 contribution = capped_weights.get(hit.source, 2.0)
@@ -1786,7 +1803,7 @@ class AIEngine:
         top = candidates[0]
         second_score = candidates[1].score if len(candidates) > 1 else 0.0
         margin = top.score - second_score
-        if top.score < 6.0 or margin < 3.0:
+        if margin < 3.0:
             return None
 
         top_key = normalise_person_name(top.name)
@@ -1797,9 +1814,28 @@ class AIEngine:
             if normalise_person_name(hit.name) == top_key
         )
         context = " ".join(part for part in evidence_parts if part)
+        # Lens's AI answer explicitly naming the subject ("This image shows
+        # X, an English footballer...") is Google's identification of the
+        # picture, not a page title repeating a name - and it is often the
+        # ONLY usable lead a keyless search returns, so it answers on its
+        # own when its sentence carries football context and no rival
+        # candidate is close (the margin check above already passed).
+        # Vague AI text without that context still goes to the vision check.
+        if "lens_ai" in top.sources:
+            ai_evidence = " ".join(
+                hit.evidence
+                for hit in result.hits
+                if hit.source == "lens_ai" and normalise_person_name(hit.name) == top_key
+            )
+            if _PLAYER_CONTEXT_RE.search(ai_evidence):
+                return top.name
+        if top.score < 6.0:
+            return None
         # A Lens related-search query ("best_query") is Google's own label for
         # what the picture shows, as strong a lead as a best-guess label.
-        strong = bool(top.sources & {"best_guess", "entity", "web_entity", "best_query"})
+        strong = bool(
+            top.sources & {"best_guess", "entity", "web_entity", "lens_ai", "best_query"}
+        )
         has_context = bool(_PLAYER_CONTEXT_RE.search(context))
         if top.score >= 9.0 and (has_context or strong):
             return top.name
@@ -1813,6 +1849,48 @@ class AIEngine:
             and (has_context or strong or result.provider in ("serpapi_lens", "google_lens"))
         ):
             return top.name
+        return None
+
+    @staticmethod
+    def _bare_player_name(text: str | None) -> str | None:
+        """The bare player name inside a sentence-shaped answer, if any.
+
+        Models answering a who-is-this photo love a full sentence ("The
+        player seen in the image is Bukayo Saka."). For this feature the
+        posted answer must be the name alone, so sentence answers are
+        reduced here; text carrying no plausible name returns ``None``
+        and is left exactly as it was.
+        """
+        cleaned = (text or "").strip().strip("\"`*“”‘’").strip()
+        if cleaned.endswith("."):
+            cleaned = cleaned[:-1].strip()
+        if not cleaned:
+            return None
+        # Already bare only when the WHOLE text is one name run. A sentence
+        # like "This is Bukayo Saka, an English footballer" can look
+        # name-shaped after label cleaning (which truncates at commas), so
+        # plausibility alone is not enough here.
+        if len(cleaned.split()) <= 4 and is_plausible_player_name(cleaned):
+            runs = _proper_name_candidates(cleaned, limit=3)
+            if runs and normalise_person_name(runs[0]) == normalise_person_name(cleaned):
+                return cleaned
+        patterns = (
+            r"(?:is|shows|features|depicts)\s+"
+            r"([A-Z][\w.'’\-]+(?:\s+[A-Z][\w.'’\-]+){0,3})",
+            r"^([A-Z][\w.'’\-]+(?:\s+[A-Z][\w.'’\-]+){0,3})\s+"
+            r"(?:is|plays|celebrates|smiles)\b",
+        )
+        for pattern in patterns:
+            for match in re.finditer(pattern, cleaned):
+                capture = match.group(1).strip(" .,\"'`*")
+                for candidate in _proper_name_candidates(capture, limit=3):
+                    if len(candidate.split()) >= 2 and is_plausible_player_name(candidate):
+                        return candidate
+                if len(capture.split()) >= 2 and is_plausible_player_name(capture):
+                    return capture
+        for candidate in _proper_name_candidates(cleaned, limit=5):
+            if len(candidate.split()) >= 2 and is_plausible_player_name(candidate):
+                return candidate
         return None
 
     async def _identify_player_with_vision(
@@ -1905,8 +1983,9 @@ class AIEngine:
                     return None
                 return (matched.name, provider, vision_model, True)
 
-            if is_plausible_player_name(cleaned):
-                return (cleaned, provider, vision_model, False)
+            bare = self._bare_player_name(cleaned)
+            if bare:
+                return (bare, provider, vision_model, False)
             return None
         return None
 

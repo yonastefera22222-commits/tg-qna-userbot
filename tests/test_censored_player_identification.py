@@ -350,6 +350,113 @@ async def test_direct_lens_hits_win_without_spending_a_serpapi_search() -> None:
 
 
 @pytest.mark.asyncio
+async def test_google_lens_ai_answer_becomes_a_lead_without_any_key() -> None:
+    # Lens now leads with an AI answer naming the subject; the kit/product
+    # matches below it are all a titles-only parse ever saw. The AI text
+    # rides in a sibling ds block, not the classic ds:0 layout.
+    page = (
+        "<html><script>AF_initDataCallback({key: 'ds:1', hash: '7', data: "
+        '["", ["This image shows Bukayo Saka, an English footballer '
+        'celebrating for Arsenal."]], sideChannel: {}});</script></html>'
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(302, headers={"location": "/search?ep=1"})
+        return httpx.Response(200, text=page)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        result = await reverse_image_search(PNG, "image/png", {}, client=client)
+    finally:
+        await client.aclose()
+
+    assert result is not None and result.provider == "google_lens"
+    ai_hits = [hit for hit in result.hits if hit.source == "lens_ai"]
+    assert [hit.name for hit in ai_hits] == ["Bukayo Saka"]
+    assert "footballer" in ai_hits[0].evidence
+
+
+@pytest.mark.asyncio
+async def test_serpapi_knowledge_graph_title_is_an_entity_lead() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "lens.google.com" in str(request.url):
+            return httpx.Response(200, text="no lens data")
+        if request.url.path == "/image":
+            return httpx.Response(200, json={"image_id": "img-kg"})
+        return httpx.Response(
+            200,
+            json={
+                "knowledge_graph": [
+                    {
+                        "title": "Bukayo Saka",
+                        "link": "https://en.wikipedia.org/wiki/Bukayo_Saka",
+                    }
+                ],
+                "visual_matches": [],
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        result = await reverse_image_search(
+            PNG, "image/png", {"serpapi_lens": "s" * 32}, client=client
+        )
+    finally:
+        await client.aclose()
+
+    assert result is not None and result.provider == "serpapi_lens"
+    entity_hits = [hit for hit in result.hits if hit.source == "entity"]
+    assert "Bukayo Saka" in {hit.name for hit in entity_hits}
+
+
+def test_lens_ai_explicit_identification_answers_and_titles_corroborate() -> None:
+    ai_only = ReverseImageResult(
+        provider="google_lens",
+        model="google-lens",
+        hits=(
+            ReverseImageHit(
+                "Bukayo Saka",
+                "lens_ai",
+                0.8,
+                "This image shows Bukayo Saka, an English footballer.",
+            ),
+        ),
+    )
+    candidates = AIEngine._score_reverse_candidates(ai_only)
+    assert candidates[0].score == 5.6
+    # An explicit AI identification with football context answers on its
+    # own (no rival candidate exists here, so the margin is the full score).
+    assert AIEngine._deterministic_player_name(candidates, ai_only, "", "") == "Bukayo Saka"
+
+    vague_ai = ReverseImageResult(
+        provider="google_lens",
+        model="google-lens",
+        hits=(
+            ReverseImageHit("Bukayo Saka", "lens_ai", 0.8, "This image shows Bukayo Saka."),
+        ),
+    )
+    vague_candidates = AIEngine._score_reverse_candidates(vague_ai)
+    # No football context in the AI sentence: below the bar, so the
+    # specialist vision check has to verify it instead.
+    assert AIEngine._deterministic_player_name(vague_candidates, vague_ai, "", "") is None
+
+    with_titles = ReverseImageResult(
+        provider="google_lens",
+        model="google-lens",
+        hits=(
+            *ai_only.hits,
+            ReverseImageHit("Bukayo Saka", "page_title", evidence="https://example.com/a"),
+            ReverseImageHit("Bukayo Saka", "page_title", evidence="https://example.com/b"),
+            ReverseImageHit("Gabriel Martinelli", "page_title", evidence="https://example.com/c"),
+        ),
+    )
+    candidates = AIEngine._score_reverse_candidates(with_titles)
+    assert candidates[0].name == "Bukayo Saka"
+    assert AIEngine._deterministic_player_name(candidates, with_titles, "", "") == "Bukayo Saka"
+
+
+@pytest.mark.asyncio
 async def test_yandex_upload_then_sites_page_is_parsed() -> None:
     state = {
         "initialState": {
@@ -545,6 +652,58 @@ async def test_an_empty_vision_reply_falls_through_to_the_next_provider(monkeypa
             fallback_provider="gemini",
             fallback_model="gemini-3.5-flash-lite",
             provider_keys={"groq": "k", "gemini": "g", "google_vision": "AIza" + "x" * 35},
+            local_math_enabled=False,
+            player_identification_enabled=True,
+            image=PNG,
+            image_mime="image/png",
+        )
+        assert res.answered and res.answer == "Bukayo Saka"
+    finally:
+        await engine.close()
+
+
+def test_bare_player_name_reduces_sentence_answers_to_the_name_only() -> None:
+    bare = AIEngine._bare_player_name
+    assert bare("Bukayo Saka") == "Bukayo Saka"
+    assert bare("Bukayo Saka.") == "Bukayo Saka"
+    assert bare("The player seen in the image is Bukayo Saka.") == "Bukayo Saka"
+    assert bare("The player in the image is Gabriel Martinelli") == "Gabriel Martinelli"
+    assert bare("This is Bukayo Saka, an English footballer.") == "Bukayo Saka"
+    assert bare("Bukayo Saka is the player pictured here.") == "Bukayo Saka"
+    # No plausible name in the text: left alone, never mangled into one.
+    assert bare("I cannot identify a person whose face is hidden.") is None
+    assert bare("") is None
+    assert bare(None) is None
+
+
+@pytest.mark.asyncio
+async def test_fallthrough_sentence_answer_is_posted_as_the_bare_name(monkeypatch) -> None:
+    async def fake_reverse(*_args, **_kwargs):
+        return ReverseImageResult(provider="google_lens", model="google-lens", hits=())
+
+    monkeypatch.setattr(engine_module, "reverse_image_search", fake_reverse)
+
+    calls = {"count": 0}
+
+    async def fake_call(**_kwargs):
+        calls["count"] += 1
+        # First call is the specialist verification (no candidates -> SKIP);
+        # the ordinary fallthrough then answers in a full sentence.
+        if calls["count"] == 1:
+            return "SKIP"
+        return "The player seen in the image is Bukayo Saka."
+
+    engine = AIEngine()
+    engine._call_provider = fake_call  # type: ignore[method-assign]
+    try:
+        res = await engine.answer_question(
+            text="Who is this player?",
+            answer_style="giveaway",
+            primary_provider="groq",
+            primary_model="openai/gpt-oss-20b",
+            fallback_provider="gemini",
+            fallback_model="gemini-3.5-flash-lite",
+            provider_keys={"groq": "k", "gemini": "g"},
             local_math_enabled=False,
             player_identification_enabled=True,
             image=PNG,

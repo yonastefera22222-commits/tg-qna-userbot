@@ -446,27 +446,34 @@ def _safe_get(value: Any, path: list[int]) -> Any:
     return current
 
 
-def _lens_prerender(page: str) -> Any:
-    """The ``ds:0`` data array embedded in a Google Lens results page.
+def _af_callback_payloads(page: str) -> dict[str, Any]:
+    """Every ``AF_initDataCallback`` data array on a Lens results page.
 
-    Lens ships its results as a JavaScript call,
-    ``AF_initDataCallback({key: 'ds:0', hash: '…', data: […], …})``. Rewriting
-    the three JS keys as JSON strings makes the payload parseable; anything
-    that does not match that shape (a consent page, a captcha, a redesign) is
-    simply ``None`` here and a miss upstream.
+    Lens ships its results as JavaScript calls,
+    ``AF_initDataCallback({key: 'ds:0', hash: '…', data: […], …})``.
+    Rewriting the three JS keys as JSON strings makes each payload
+    parseable; a block that does not match that shape (a consent page, a
+    captcha, a redesign) is simply absent here and a miss upstream. The
+    classic visual-match layout lives in ``ds:0``, but the AI answer Lens
+    now shows for a recognised subject rides in a sibling block, so all
+    of them are parsed and handed to the caller.
     """
+    payloads: dict[str, Any] = {}
     for script in re.findall(r"<script[^>]*>(.*?)</script>", page or "", re.DOTALL | re.IGNORECASE):
-        if "AF_initDataCallback(" not in script or "ds:0" not in script:
+        marker = script.find("AF_initDataCallback(")
+        if marker < 0:
             continue
-        raw = script[script.index("AF_initDataCallback(") + len("AF_initDataCallback(") :]
-        raw = raw.strip()
+        key_match = re.search(r"key\s*:\s*'(ds:\d+)'", script)
+        if key_match is None or key_match.group(1) in payloads:
+            continue
+        raw = script[marker + len("AF_initDataCallback(") :].strip()
         if raw.endswith(";"):
             raw = raw[:-1].strip()
         if raw.endswith(")"):
             raw = raw[:-1]
         raw = re.sub(
-            r"key\s*:\s*'ds:0'\s*,\s*hash\s*:\s*'(\d+)'\s*,\s*data\s*:",
-            r'"key": "ds:0", "hash": "\1", "data":',
+            r"key\s*:\s*'(ds:\d+)'\s*,\s*hash\s*:\s*'(\d+)'\s*,\s*data\s*:",
+            r'"key": "\1", "hash": "\2", "data":',
             raw,
             count=1,
         )
@@ -476,11 +483,147 @@ def _lens_prerender(page: str) -> Any:
         except Exception:  # noqa: BLE001 - a reshaped page is a miss, not an error
             continue
         data = parsed.get("data") if isinstance(parsed, dict) else None
-        if isinstance(data, list) and len(data) > 1:
-            return data[1]
-        if isinstance(data, list) and data:
-            return data[0]
+        if isinstance(data, list):
+            payloads[key_match.group(1)] = data
+    return payloads
+
+
+def _lens_prerender(page: str) -> Any:
+    """The classic ``ds:0`` prerender array (main match + visual matches)."""
+    data = _af_callback_payloads(page).get("ds:0")
+    if isinstance(data, list) and len(data) > 1:
+        return data[1]
+    if isinstance(data, list) and data:
+        return data[0]
     return None
+
+
+def _walk_payload_strings(node: Any, out: list[str], budget: list[int]) -> None:
+    """Collect bounded string leaves from a nested payload structure."""
+    if budget[0] <= 0:
+        return
+    budget[0] -= 1
+    if isinstance(node, str):
+        if 0 < len(node) <= 2000:
+            out.append(node)
+    elif isinstance(node, list):
+        for item in node:
+            _walk_payload_strings(item, out, budget)
+            if budget[0] <= 0:
+                return
+    elif isinstance(node, dict):
+        for value in node.values():
+            _walk_payload_strings(value, out, budget)
+            if budget[0] <= 0:
+                return
+
+
+#: Sentence shapes in which Lens's AI answer names the subject. The capture
+#: is validated as a plausible player name before it becomes a lead, and the
+#: sentence itself is kept as evidence (and football-context text) upstream.
+_AI_IDENTITY_RES = (
+    re.compile(
+        r"(?:this|the) (?:image|photo|picture) (?:shows|features|depicts|is of)\s+"
+        r"([A-Z][\w.'’\-]+(?:\s+[A-Z][\w.'’\-]+){0,3})",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:person|player|man|footballer|soccer player)"
+        r"(?: in (?:the )?(?:image|photo|picture))? (?:is|appears to be)\s+"
+        r"([A-Z][\w.'’\-]+(?:\s+[A-Z][\w.'’\-]+){0,3})",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"pictured (?:is|here is)\s+([A-Z][\w.'’\-]+(?:\s+[A-Z][\w.'’\-]+){0,3})",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"([A-Z][\w.'’\-]+(?:\s+[A-Z][\w.'’\-]+){0,3}) is an?\s+"
+        r"(?:(?:english|spanish|french|german|italian|portuguese|dutch|brazilian|"
+        r"argentinian|nigerian|ghanaian|senegalese|cameroonian|moroccan|"
+        r"american|mexican|japanese|korean|australian|professional)\s+){0,3}"
+        r"(?:footballer|soccer player)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:footballer|soccer player) (?:named|called)\s+"
+        r"([A-Z][\w.'’\-]+(?:\s+[A-Z][\w.'’\-]+){0,3})",
+        re.IGNORECASE,
+    ),
+)
+
+_FOOTBALLER_SUBTITLE_RE = re.compile(r"\b(?:footballer|soccer player)\b", re.IGNORECASE)
+
+
+def _identity_names_from_text(text: str) -> list[tuple[str, str]]:
+    """``(name, evidence sentence)`` pairs an AI answer explicitly states."""
+    found: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    flat = re.sub(r"\s+", " ", text or "")
+    for pattern in _AI_IDENTITY_RES:
+        for match in pattern.finditer(flat):
+            capture = match.group(1)
+            candidates = [_clean_name(capture), *_proper_name_candidates(capture, limit=3)]
+            for candidate in candidates:
+                if (
+                    candidate
+                    and len(candidate.split()) >= 2
+                    and is_plausible_player_name(candidate)
+                ):
+                    key = normalise_person_name(candidate)
+                    if not key or key in seen:
+                        break
+                    seen.add(key)
+                    start = flat.rfind(". ", 0, match.start()) + 2
+                    end = flat.find(". ", match.end())
+                    evidence = flat[start : end if end > 0 else len(flat)].strip()[:220]
+                    found.append((candidate, evidence))
+                    break
+            if len(found) >= 5:
+                return found
+    return found
+
+
+def _entity_names_from_payload(node: Any, out: set[str], budget: list[int]) -> None:
+    """Names sitting beside a "footballer" subtitle in a payload list.
+
+    Lens's entity header is a name plus a one-line description ("English
+    footballer"); when the fixed index paths move, that pairing is still
+    recognisable wherever it sits in the nested arrays.
+    """
+    if budget[0] <= 0:
+        return
+    budget[0] -= 1
+    if isinstance(node, list):
+        strings = [item for item in node if isinstance(item, str) and len(item) <= 120]
+        if strings and any(_FOOTBALLER_SUBTITLE_RE.search(item) for item in strings):
+            for item in strings:
+                if _FOOTBALLER_SUBTITLE_RE.search(item):
+                    continue
+                clean = _clean_name(item)
+                if clean and len(clean.split()) >= 2 and is_plausible_player_name(clean):
+                    out.add(clean)
+        for item in node:
+            _entity_names_from_payload(item, out, budget)
+            if budget[0] <= 0:
+                return
+    elif isinstance(node, dict):
+        for value in node.values():
+            _entity_names_from_payload(value, out, budget)
+            if budget[0] <= 0:
+                return
+
+
+def _page_visible_text(page: str) -> str:
+    """The rendered text of a results page, scripts and styles removed."""
+    text = re.sub(
+        r"<script.*?</script>|<style.*?</style>",
+        " ",
+        page or "",
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    text = re.sub(r"<[^>]+>", " ", text)
+    return re.sub(r"\s+", " ", html.unescape(text))
 
 
 def _parse_google_lens_html(page: str) -> ReverseImageResult:
@@ -514,6 +657,40 @@ def _parse_google_lens_html(page: str) -> ReverseImageResult:
             for match in visual[:15]:
                 add_title(_safe_get(match, [3]), "page_title", _safe_get(match, [5]))
 
+    # The AI answer Lens now leads with for a recognised subject ("This
+    # image shows Bukayo Saka, an English footballer...") is the strongest
+    # lead on the page - stronger than the kit/product matches below it,
+    # which is all a titles-only parse ever saw. It rides in the payload
+    # blocks and in the rendered text; collect both, plus any entity
+    # header (name beside a footballer subtitle) whose fixed path moved.
+    payloads = _af_callback_payloads(page)
+    texts: list[str] = []
+    budget = [40000]
+    for data in payloads.values():
+        _walk_payload_strings(data, texts, budget)
+    ai_names: dict[str, tuple[str, str]] = {}
+    for text in texts:
+        if len(text) < 40:
+            continue
+        for name, evidence in _identity_names_from_text(text):
+            ai_names.setdefault(normalise_person_name(name), (name, evidence))
+    for name, evidence in _identity_names_from_text(_page_visible_text(page)):
+        ai_names.setdefault(normalise_person_name(name), (name, evidence))
+    for name, evidence in list(ai_names.values())[:5]:
+        hits.append(ReverseImageHit(name, "lens_ai", 0.8, evidence))
+        if evidence:
+            labels.append(evidence)
+
+    entity_names: set[str] = set()
+    entity_budget = [40000]
+    for data in payloads.values():
+        _entity_names_from_payload(data, entity_names, entity_budget)
+    for name in sorted(entity_names)[:5]:
+        if normalise_person_name(name) in ai_names:
+            continue
+        hits.append(ReverseImageHit(name, "entity", evidence=name))
+        labels.append(name)
+
     return ReverseImageResult(
         provider="google_lens",
         model=GOOGLE_LENS_MODEL,
@@ -532,7 +709,13 @@ async def _google_lens_search(
 ) -> ReverseImageResult | None:
     """Keyless Lens upload: POST the file, then read the redirect target."""
     filename = "player.png" if (mime or "").lower().endswith("png") else "player.jpg"
-    headers = {**_BROWSER_HEADERS, "Referer": "https://lens.google.com/"}
+    # The consent cookie stops EU consent redirects replacing the results
+    # payload with an interstitial the parser can only read as "no match".
+    headers = {
+        **_BROWSER_HEADERS,
+        "Referer": "https://lens.google.com/",
+        "Cookie": "CONSENT=YES+",
+    }
     try:
         resp = await client.post(
             GOOGLE_LENS_UPLOAD_URL,
@@ -559,6 +742,11 @@ async def _google_lens_search(
     if resp.status_code != 200:
         logger.warning("Google Lens direct upload HTTP %s", resp.status_code)
         return None
+    if "/sorry/" in str(resp.url) or "unusual traffic" in (resp.text or "")[:20000].lower():
+        logger.warning(
+            "Google Lens direct upload appears captcha-blocked from this "
+            "address; the keyless route cannot answer from here"
+        )
     return _parse_google_lens_html(resp.text)
 
 
@@ -794,6 +982,50 @@ def _parse_serpapi_lens(body: dict) -> ReverseImageResult:
         if isinstance(items, list):
             for item in items[:15]:
                 add_item(item, source)
+
+    # The knowledge graph is Google's own "who that is" header for the
+    # picture - the entity Lens recognised, before any page-title
+    # consensus. It was going unread entirely.
+    knowledge_graph = body.get("knowledge_graph") if isinstance(body, dict) else None
+    kg_items = (
+        knowledge_graph
+        if isinstance(knowledge_graph, list)
+        else [knowledge_graph]
+        if isinstance(knowledge_graph, dict)
+        else []
+    )
+    for item in kg_items[:5]:
+        if not isinstance(item, dict):
+            continue
+        title = _clean_text(item.get("title") or item.get("name") or item.get("query"))
+        link = _clean_text(item.get("link") or item.get("url"))
+        if title:
+            labels.append(title)
+        clean = _clean_name(title)
+        if clean and is_plausible_player_name(clean):
+            evidence = " ".join(part for part in (title, link) if part)
+            hits.append(ReverseImageHit(clean, "entity", evidence=evidence))
+
+    # An AI answer, when SerpApi returns one, names the subject outright;
+    # the field name has shifted before, so look under the known keys and
+    # keep only sentences that explicitly identify someone.
+    if isinstance(body, dict):
+        ai_texts: list[str] = []
+        ai_budget = [4000]
+        for key in ("ai_overview", "ai_mode", "ai_answer"):
+            _walk_payload_strings(body.get(key), ai_texts, ai_budget)
+        seen_ai: set[str] = set()
+        for text in ai_texts:
+            if len(text) < 40:
+                continue
+            for name, evidence in _identity_names_from_text(text):
+                key = normalise_person_name(name)
+                if not key or key in seen_ai:
+                    continue
+                seen_ai.add(key)
+                hits.append(ReverseImageHit(name, "lens_ai", 0.8, evidence))
+                if evidence:
+                    labels.append(evidence)
 
     return ReverseImageResult(
         provider="serpapi_lens",
