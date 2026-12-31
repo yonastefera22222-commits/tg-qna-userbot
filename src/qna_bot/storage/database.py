@@ -27,6 +27,7 @@ SECRET_SETTING_KEYS = frozenset(
         "api_key_apinex",
         "api_key_mistral",
         "api_key_ocrspace",
+        "api_key_serpapi_lens",
         "api_key_google_vision",
         "api_key_bing_visual",
         # Exness Trader API credentials. The private key signs every request,
