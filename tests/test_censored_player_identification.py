@@ -11,7 +11,9 @@ confident wrong name.
 from __future__ import annotations
 
 import base64
+import html
 import json
+import os
 import sqlite3
 from unittest.mock import AsyncMock, MagicMock
 
@@ -22,8 +24,10 @@ from qna_bot.ai import engine as engine_module
 from qna_bot.ai.engine import AIEngine
 from qna_bot.ai.providers import PROVIDERS, chat_provider_keys, chat_providers
 from qna_bot.ai.reverse_image import (
+    SERPAPI_MAX_IMAGE_BYTES,
     ReverseImageHit,
     ReverseImageResult,
+    _serpapi_image_bytes,
     is_plausible_player_name,
     reverse_image_search,
 )
@@ -190,13 +194,14 @@ async def test_reverse_search_a_provider_outage_is_still_not_an_error() -> None:
 def test_reverse_providers_are_key_only_and_never_chat_providers() -> None:
     from qna_bot.dashboard.handlers.ai_settings import api_key_problem
 
-    for slug in ("google_vision", "bing_visual"):
+    for slug in ("serpapi_lens", "google_vision", "bing_visual"):
         spec = PROVIDERS[slug]
         assert spec.capabilities == frozenset({"reverse_image"})
         assert slug not in {s.slug for s in chat_providers()}
         assert f"api_key_{slug}" in SECRET_SETTING_KEYS
     assert api_key_problem(PROVIDERS["google_vision"], "AIza" + "x" * 35) is None
     assert api_key_problem(PROVIDERS["bing_visual"], "b" * 32) is None
+    assert api_key_problem(PROVIDERS["serpapi_lens"], "s" * 32) is None
 
 
 @pytest.mark.asyncio
@@ -204,9 +209,11 @@ async def test_reverse_keys_are_stored_but_do_not_count_as_chat_keys(tmp_path) -
     db = Database(tmp_path / "t.db", SecretCipher.from_env_or_file(None, tmp_path / ".k"))
     await db.connect()
     try:
+        await db.set_provider_key("serpapi_lens", "s" * 32)
         await db.set_provider_key("google_vision", "AIza" + "x" * 35)
         await db.set_provider_key("bing_visual", "b" * 32)
         keys = await db.get_all_provider_keys()
+        assert keys["serpapi_lens"] == "s" * 32
         assert keys["google_vision"] == "AIza" + "x" * 35
         assert keys["bing_visual"] == "b" * 32
         assert chat_provider_keys(keys) == {}
@@ -237,6 +244,209 @@ async def test_reverse_key_probes_use_an_image_search() -> None:
         ok, _ms, detail = await engine.test_connection("bing_visual", "visualsearch", "b" * 32)
         assert ok, detail
         assert any("api.bing.microsoft.com" in url for url in seen)
+    finally:
+        await engine.close()
+
+
+# ---------------------------------------------------------------------------
+# The free routes: SerpApi Lens, direct Lens upload, Yandex CBIR
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_serpapi_lens_uploads_the_file_then_searches_by_image_id() -> None:
+    seen: dict = {"urls": []}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["urls"].append(str(request.url))
+        if request.url.path == "/image":
+            seen["upload_body"] = request.content
+            return httpx.Response(200, json={"image_id": "img-123", "message": "ok"})
+        seen["params"] = dict(request.url.params)
+        return httpx.Response(
+            200,
+            json={
+                "exact_matches": [
+                    {
+                        "title": "Bukayo Saka celebrates for Arsenal",
+                        "link": "https://example.com/saka",
+                        "source": "Example",
+                    }
+                ],
+                "visual_matches": [
+                    {
+                        "title": "Bukayo Saka Arsenal shirt photo",
+                        "link": "https://example.com/saka-2",
+                        "query": "Bukayo Saka",
+                    }
+                ],
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        result = await reverse_image_search(
+            PNG,
+            "image/png",
+            {"serpapi_lens": "s" * 32, "google_vision": "AIza" + "x" * 35},
+            client=client,
+        )
+    finally:
+        await client.aclose()
+
+    assert result is not None and result.provider == "serpapi_lens"
+    assert "Bukayo Saka" in {hit.name for hit in result.hits}
+    # One free upload + one metered search, and the paid route is never spent.
+    assert seen["params"]["engine"] == "google_lens"
+    assert seen["params"]["image_id"] == "img-123"
+    assert seen["params"]["type"] == "all"
+    assert b'name="image"' in seen["upload_body"]
+    assert not any("vision.googleapis.com" in url for url in seen["urls"])
+    assert not any("lens.google.com" in url for url in seen["urls"])
+
+
+def test_serpapi_image_is_shrunk_under_the_upload_limit() -> None:
+    from PIL import Image
+
+    noise = Image.frombytes("RGB", (900, 900), os.urandom(900 * 900 * 3))
+    import io
+
+    buffer = io.BytesIO()
+    noise.save(buffer, format="PNG")
+    big_png = buffer.getvalue()
+    assert len(big_png) > SERPAPI_MAX_IMAGE_BYTES
+
+    prepared = _serpapi_image_bytes(big_png, "image/png")
+    assert prepared is not None
+    data, mime = prepared
+    assert len(data) <= SERPAPI_MAX_IMAGE_BYTES
+    assert mime == "image/jpeg"
+
+
+def _lens_results_html() -> str:
+    """A Lens results page carrying the ds:0 payload at the known paths."""
+
+    def nest(pairs):
+        root: list = []
+        for path, value in pairs:
+            cur = root
+            for i, idx in enumerate(path):
+                while len(cur) <= idx:
+                    cur.append(None)
+                if i == len(path) - 1:
+                    cur[idx] = value
+                else:
+                    if not isinstance(cur[idx], list):
+                        cur[idx] = []
+                    cur = cur[idx]
+        return root
+
+    visual_match = [None] * 6
+    visual_match[3] = "Gabriel Martinelli celebrates for Arsenal"
+    visual_match[5] = "https://example.com/martinelli"
+    prerender = nest(
+        [
+            ((0, 1, 8, 12, 0, 0, 0), "Bukayo Saka"),
+            ((0, 1, 8, 12, 0, 2, 0, 4), "https://example.com/saka"),
+            ((1, 1, 8, 8, 0, 12), [visual_match]),
+        ]
+    )
+    payload = json.dumps([None, prerender])
+    return (
+        "<html><script>AF_initDataCallback({key: 'ds:0', hash: '42', data: "
+        + payload
+        + ", sideChannel: {}});</script></html>"
+    )
+
+
+@pytest.mark.asyncio
+async def test_google_lens_direct_upload_follows_the_redirect_and_parses() -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(f"{request.method} {request.url.path}")
+        if request.method == "POST":
+            assert b'name="encoded_image"' in request.content
+            return httpx.Response(302, headers={"location": "/search?ep=1"})
+        return httpx.Response(200, text=_lens_results_html())
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        result = await reverse_image_search(PNG, "image/png", {}, client=client)
+    finally:
+        await client.aclose()
+
+    assert result is not None and result.provider == "google_lens"
+    names = {hit.name for hit in result.hits}
+    assert "Bukayo Saka" in names
+    assert "Gabriel Martinelli" in names
+    assert calls == ["POST /upload", "GET /search"]
+
+
+@pytest.mark.asyncio
+async def test_yandex_upload_then_sites_page_is_parsed() -> None:
+    state = {
+        "initialState": {
+            "cbirSites": {
+                "sites": [
+                    {
+                        "title": "Bukayo Saka celebrates for Arsenal",
+                        "url": "https://example.com/saka",
+                        "domain": "example.com",
+                    }
+                ]
+            },
+            "cbirTags": {"tags": [{"text": "Bukayo Saka"}]},
+        }
+    }
+    page = f'<html><div data-state="{html.escape(json.dumps(state), quote=True)}"></div></html>'
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "lens.google.com" in str(request.url):
+            return httpx.Response(200, text="no lens data")
+        assert "yandex.com.tr" in str(request.url)
+        if request.method == "POST":
+            assert b'name="upfile"' in request.content
+            return httpx.Response(
+                200,
+                json={
+                    "blocks": [
+                        {"params": {"url": "cbir_id=999%2Fxyz&rpt=imageview"}}
+                    ]
+                },
+            )
+        assert request.url.params.get("cbir_id") == "999/xyz"
+        return httpx.Response(200, text=page)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        # Lens first: its upload answers the Yandex upload JSON here, which
+        # parses to no Lens leads, so the chain must fall through to Yandex.
+        result = await reverse_image_search(PNG, "image/png", {}, client=client)
+    finally:
+        await client.aclose()
+
+    assert result is not None and result.provider == "yandex_images"
+    assert "Bukayo Saka" in {hit.name for hit in result.hits}
+    assert any("example.com/saka" in p for p in result.pages)
+
+
+@pytest.mark.asyncio
+async def test_serpapi_key_probe_uploads_and_searches() -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        if request.url.path == "/image":
+            return httpx.Response(200, json={"image_id": "probe-1"})
+        return httpx.Response(200, json={"visual_matches": []})
+
+    engine = AIEngine()
+    engine._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))  # type: ignore[assignment]
+    try:
+        ok, _ms, detail = await engine.test_connection("serpapi_lens", "google-lens", "s" * 32)
+        assert ok, detail
+        assert seen == ["/image", "/search.json"]
     finally:
         await engine.close()
 

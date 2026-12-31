@@ -279,6 +279,29 @@ PROVIDERS: dict[str, ProviderSpec] = {
             ),
         ),
     ),
+    "serpapi_lens": ProviderSpec(
+        slug="serpapi_lens",
+        name="SerpApi Google Lens",
+        emoji="🎯",
+        signup_url="https://serpapi.com/users/sign_up",
+        base_url="https://serpapi.com",
+        # No model choice: the Lens engine is the feature. The preset exists so
+        # the dashboard has something real to show and probe. The free plan
+        # includes 250 searches a month, counted only on successful searches.
+        default_model="google-lens",
+        key_prefixes=(),
+        # SerpApi keys are long opaque tokens.
+        key_min_length=16,
+        capabilities=frozenset({"reverse_image"}),
+        presets=(
+            ModelPreset(
+                "google-lens",
+                "Google Lens",
+                "Reverse-image matching for censored footballer photos (free tier)",
+                supports_vision=True,
+            ),
+        ),
+    ),
     "google_vision": ProviderSpec(
         slug="google_vision",
         name="Google Cloud Vision",

@@ -1030,7 +1030,7 @@ class AIEngine:
         treated as our problem -- we look up the live replacement, retry, and
         report what happened instead of "key test failed".
         """
-        if provider in ("google_vision", "bing_visual"):
+        if provider in ("google_vision", "bing_visual", "serpapi_lens"):
             # Reverse-image providers cannot answer a trivia probe either; the
             # request that proves the key is a tiny image search.
             return await self._probe_reverse_image(provider, api_key)
