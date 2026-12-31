@@ -2056,10 +2056,10 @@ class AIEngine:
             logger.warning(
                 "Censored-player reverse search found no usable leads "
                 "(provider=%s, hits=%d). With no SerpApi/Google Vision key "
-                "saved, the keyless Lens/Yandex routes are likely blocked "
-                "or captcha'd from this server; save a free SerpApi key "
-                "under AI Providers & Models (250 searches/month) for the "
-                "reliable route.",
+                "saved, the keyless routes (Google Lens, TinEye, Baidu, "
+                "Bing web, Yandex) are likely blocked or captcha'd from "
+                "this server; save a free SerpApi key under AI Providers "
+                "& Models (250 searches/month) for the reliable route.",
                 reverse_result.provider if reverse_result else "none",
                 len(reverse_result.hits) if reverse_result else 0,
             )

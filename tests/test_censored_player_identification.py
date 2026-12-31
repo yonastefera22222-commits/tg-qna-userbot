@@ -10,11 +10,13 @@ confident wrong name.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import html
 import json
 import os
 import sqlite3
+import time
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -611,6 +613,8 @@ async def test_direct_lens_first_then_serpapi_then_yandex_when_all_empty() -> No
 @pytest.mark.asyncio
 async def test_tineye_exact_copy_slug_names_are_leads_without_any_key() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "lens.google.com":
+            return httpx.Response(200, text="no lens data here")
         assert request.url.host == "tineye.com"
         body = {
             "query_hash": "abc123",
@@ -693,6 +697,8 @@ async def test_baidu_graph_same_and_similar_cards_become_leads() -> None:
                 200, json={"data": {"url": "https://graph.baidu.com/pcpage/index?tpl_from=pc"}}
             )
         if request.url.path == "/pcpage/index":
+            return httpx.Response(302, headers={"Location": "/pcpage/final"})
+        if request.url.path == "/pcpage/final":
             return httpx.Response(200, text=page)
         if "acjson" in request.url.path:
             return httpx.Response(200, json={"data": {"list": simi_list}})
@@ -774,6 +780,20 @@ async def test_bing_web_upload_then_knowledge_entity_and_pages_leads() -> None:
             return httpx.Response(200, json=knowledge)
         if request.url.host == "www.bing.com" and request.method == "POST":
             seen["upload_params"] = dict(request.url.params)
+            seen["upload_content_type"] = request.headers.get("content-type", "")
+            seen["upload_body"] = request.content
+            # Like the real site: redirect to the results page, which is
+            # where the session key, BCID and signature live.
+            return httpx.Response(
+                302,
+                headers={
+                    "Location": (
+                        "https://www.bing.com/images/search?"
+                        "view=detailv2&insightsToken=bcid_ABC123&skey=KEY99"
+                    )
+                },
+            )
+        if request.url.host == "www.bing.com" and request.method == "GET":
             return httpx.Response(200, text=upload_page)
         if request.url.host == "lens.google.com":
             return httpx.Response(200, text="no lens data here")
@@ -791,6 +811,9 @@ async def test_bing_web_upload_then_knowledge_entity_and_pages_leads() -> None:
 
     assert result is not None and result.provider == "bing_web"
     assert seen["upload_params"].get("iss") == "sbiupload"  # type: ignore[union-attr]
+    assert seen["upload_content_type"].startswith("multipart/form-data")  # type: ignore[union-attr]
+    assert b'name="imageBin"' in seen["upload_body"]  # type: ignore[operator]
+    assert b'name="cbir"' in seen["upload_body"]  # type: ignore[operator]
     names = {hit.name for hit in result.hits}
     assert "Arsenal F.C" in names
     entity_hits = [hit for hit in result.hits if hit.source == "entity"]
@@ -839,6 +862,51 @@ async def test_keyless_routes_run_after_serpapi_and_before_yandex() -> None:
     bing_at = hosts.index("www.bing.com")
     yandex_at = hosts.index("yandex.com.tr")
     assert hosts.index("serpapi.com") < tineye_at < baidu_at < bing_at < yandex_at
+
+
+@pytest.mark.asyncio
+async def test_a_slow_keyless_route_is_cut_off_and_the_next_route_answers() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "lens.google.com":
+            await asyncio.sleep(2.0)
+            return httpx.Response(200, text="too late")
+        if request.url.host == "tineye.com":
+            return httpx.Response(
+                200,
+                json={
+                    "matches": [
+                        {
+                            "domain": "example-sports.com",
+                            "image_url": "https://cdn.example.com/a/bukayo-saka-goal.jpg",
+                            "backlinks": [
+                                {
+                                    "url": "https://cdn.example.com/a/bukayo-saka-goal.jpg",
+                                    "backlink": (
+                                        "https://www.example-sports.com/"
+                                        "bukayo-saka-celebrates-goal/"
+                                    ),
+                                    "crawl_date": "2026-01-01T00:00:00Z",
+                                }
+                            ],
+                        }
+                    ],
+                    "total_pages": 1,
+                },
+            )
+        return httpx.Response(404, text="not found")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    started = time.perf_counter()
+    try:
+        result = await reverse_image_search(PNG, "image/png", {}, client=client, timeout=0.5)
+    finally:
+        await client.aclose()
+    elapsed = time.perf_counter() - started
+
+    # Lens hung past its budget and was cut off rather than eating the
+    # whole chain; TinEye then answered inside the same call.
+    assert result is not None and result.provider == "tineye_web"
+    assert elapsed < 1.5
 
 
 def test_two_source_consensus_below_the_top_bar_still_answers() -> None:

@@ -25,11 +25,21 @@ wants a billing account or meters a small free quota:
   the direct upload, so this is the reliable Lens route.
 * Google Cloud Vision Web Detection (optional key) - the official API; the
   first 1,000 units a month are free, then $3.50 per 1,000.
+* TinEye web search (keyless) - POST the file to TinEye's result API;
+  exact-copy matches come back with the pages that carry the photo.
+* Baidu graph search (keyless) - upload to Baidu's graph service and read
+  the result cards (exact copies and similar images) from the results
+  page it returns.
+* Bing website visual search (keyless) - the base64 upload bing.com's own
+  visual-search page performs, followed by its knowledge request, which
+  returns the same tag/action JSON the retired keyed API did (including
+  an Entity action when Bing recognises a person).
 * Yandex Images CBIR upload (keyless, best effort) - upload, then read the
   hosting-site cards from the results page.
 
-Bing Visual Search used to be a fallback here; Microsoft retired its Bing
-Search APIs in August 2025, so that route and its provider entry are gone.
+Bing's keyed Visual Search API was retired by Microsoft in August 2025;
+the Bing route above uses the bing.com website flow instead, so it needs
+no key and no account.
 
 With no route answering, the engine's specialist vision prompt can still
 identify a footballer from kit, number, physique, tattoos, boots, and pose,
@@ -40,6 +50,7 @@ never a fabricated match.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import html
 import io
@@ -1266,6 +1277,7 @@ async def _tineye_search(
             files={"image": (filename, image, mime or "image/jpeg")},
             headers=_BROWSER_HEADERS,
             timeout=timeout,
+            follow_redirects=True,
         )
     except Exception as exc:  # noqa: BLE001 - a failed lead must not break an answer
         logger.warning("TinEye web search failed (%s)", type(exc).__name__)
@@ -1355,6 +1367,7 @@ async def _baidu_graph_search(
             data={"from": "pc"},
             files={"image": (filename, image, mime or "image/jpeg")},
             timeout=timeout,
+            follow_redirects=True,
         )
         if upload.status_code != 200:
             logger.warning("Baidu graph upload HTTP %s", upload.status_code)
@@ -1369,7 +1382,9 @@ async def _baidu_graph_search(
         if not isinstance(data_url, str) or not data_url:
             logger.warning("Baidu graph upload carried no results URL")
             return None
-        page = await client.get(data_url, headers=_BROWSER_HEADERS, timeout=timeout)
+        page = await client.get(
+            data_url, headers=_BROWSER_HEADERS, timeout=timeout, follow_redirects=True
+        )
         if page.status_code != 200:
             logger.warning("Baidu graph results page HTTP %s", page.status_code)
             return None
@@ -1399,6 +1414,7 @@ async def _baidu_graph_search(
                         httpx.URL("https://graph.baidu.com").join(first_url),
                         headers=_BROWSER_HEADERS,
                         timeout=timeout,
+                        follow_redirects=True,
                     )
                     if resp.status_code == 200:
                         payload = resp.json()
@@ -1534,11 +1550,20 @@ async def _bing_web_search(
     """
     headers = {**_BROWSER_HEADERS, "Referer": "https://www.bing.com/images"}
     try:
+        # The website form is multipart (the reference implementations
+        # send files=, not a urlencoded body), and the answer is a
+        # redirect to the results page carrying the session key, BCID
+        # and signature - redirects must be followed or the 302 itself
+        # is all we get back.
         upload = await client.post(
             BING_WEB_UPLOAD_URL,
-            data={"cbir": "sbi", "imageBin": base64.b64encode(image).decode("ascii")},
+            files={
+                "cbir": (None, "sbi"),
+                "imageBin": (None, base64.b64encode(image).decode("ascii")),
+            },
             headers=headers,
             timeout=timeout,
+            follow_redirects=True,
         )
         if upload.status_code != 200:
             logger.warning("Bing web visual-search upload HTTP %s", upload.status_code)
@@ -1566,6 +1591,10 @@ async def _bing_web_search(
             knowledge_headers["X-Image-Knowledge-Signature"] = _bing_decrypt_signature(
                 signature_match.group(1)
             )
+        # The upload session's cookies make the knowledge endpoint
+        # answer with the HTML results page instead of its JSON; the
+        # maintained implementations drop them before this call.
+        client.cookies.clear()
         resp = await client.post(
             BING_WEB_KNOWLEDGE_URL,
             params={
@@ -1591,6 +1620,7 @@ async def _bing_web_search(
                 )
             },
             timeout=timeout,
+            follow_redirects=True,
         )
         if resp.status_code != 200:
             logger.warning("Bing web knowledge request HTTP %s", resp.status_code)
@@ -1637,9 +1667,31 @@ async def reverse_image_search(
     http = client or httpx.AsyncClient()
     first_result: ReverseImageResult | None = None
 
-    async def attempt(awaitable) -> ReverseImageResult | None:
+    async def attempt(
+        awaitable, *, budget: float | None = None
+    ) -> ReverseImageResult | None:
         nonlocal first_result
-        result = await awaitable
+        try:
+            if budget is None:
+                result = await awaitable
+            else:
+                # A multi-request route gets ONE total budget, not a fresh
+                # timeout per request: without this, Baidu (upload + page +
+                # similar) or Bing (upload + knowledge) could each burn
+                # several timeouts before the chain ever reached Yandex.
+                result = await asyncio.wait_for(awaitable, timeout=budget)
+        except TimeoutError:
+            logger.warning(
+                "Reverse-image route exceeded its %.1fs budget; trying the next route",
+                budget,
+            )
+            return None
+        if result is not None:
+            logger.info(
+                "Reverse-image route %s returned %d hit(s)",
+                result.provider,
+                len(result.hits),
+            )
         if result is not None and result.hits:
             return result
         if first_result is None:
@@ -1657,7 +1709,10 @@ async def reverse_image_search(
         # blocked upload parses to the same emptiness - so SerpApi still
         # runs after it.
         free_timeout = min(timeout, 8.0)
-        hit = await attempt(_google_lens_search(image, mime, client=http, timeout=free_timeout))
+        hit = await attempt(
+            _google_lens_search(image, mime, client=http, timeout=free_timeout),
+            budget=free_timeout,
+        )
         if hit is not None:
             return hit
 
@@ -1686,19 +1741,31 @@ async def reverse_image_search(
         # Bing names a recognised person. They run after the keyed routes
         # because those are faster when present, and before Yandex
         # because Yandex's captcha wall is the worst of the lot.
-        hit = await attempt(_tineye_search(image, mime, client=http, timeout=free_timeout))
+        hit = await attempt(
+            _tineye_search(image, mime, client=http, timeout=free_timeout),
+            budget=free_timeout,
+        )
         if hit is not None:
             return hit
 
-        hit = await attempt(_baidu_graph_search(image, mime, client=http, timeout=free_timeout))
+        hit = await attempt(
+            _baidu_graph_search(image, mime, client=http, timeout=free_timeout),
+            budget=free_timeout,
+        )
         if hit is not None:
             return hit
 
-        hit = await attempt(_bing_web_search(image, mime, client=http, timeout=free_timeout))
+        hit = await attempt(
+            _bing_web_search(image, mime, client=http, timeout=free_timeout),
+            budget=free_timeout,
+        )
         if hit is not None:
             return hit
 
-        hit = await attempt(_yandex_search(image, mime, client=http, timeout=free_timeout))
+        hit = await attempt(
+            _yandex_search(image, mime, client=http, timeout=free_timeout),
+            budget=free_timeout,
+        )
         if hit is not None:
             return hit
 
