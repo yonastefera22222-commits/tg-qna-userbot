@@ -325,26 +325,7 @@ PROVIDERS: dict[str, ProviderSpec] = {
             ),
         ),
     ),
-    "bing_visual": ProviderSpec(
-        slug="bing_visual",
-        name="Bing Visual Search",
-        emoji="🧭",
-        signup_url="https://www.microsoft.com/en-us/bing/apis",
-        base_url="https://api.bing.microsoft.com/v7.0/images",
-        default_model="visualsearch",
-        key_prefixes=(),
-        # Azure subscription keys are opaque tokens; the HTTP probe decides.
-        key_min_length=16,
-        capabilities=frozenset({"reverse_image"}),
-        presets=(
-            ModelPreset(
-                "visualsearch",
-                "Visual Search",
-                "Reverse-image insights and entity matching",
-                supports_vision=True,
-            ),
-        ),
-    ),
+
 }
 
 
