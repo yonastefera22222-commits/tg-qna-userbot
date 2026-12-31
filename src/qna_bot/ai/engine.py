@@ -98,9 +98,12 @@ _PLAYER_ID_SYSTEM_PROMPT = (
     "Identify only a well-known professional association football player in the "
     "attached photo. The player's face may be deliberately obscured with "
     "scribbles, blur, a crop, or black marks; do not refuse merely because the "
-    "face is hidden. Use visible non-face evidence only: kit colours and crest, "
-    "shirt number, body build, hairstyle, tattoos, boots, pose, stadium and "
-    "match context, plus any reverse-image candidates supplied in the user "
+    "face is hidden. Even when every pixel of the face is hidden or redrawn, "
+    "the visible head outline, ears, neck, jaw shape and any uncovered skin "
+    "are still recognition evidence: match them against the well-known "
+    "footballers you know. Use all visible evidence together: kit colours and "
+    "crest, shirt number, body build, hairstyle, tattoos, boots, pose, stadium "
+    "and match context, plus any reverse-image candidates supplied in the user "
     "prompt. Return exactly one bare player name and nothing else if confident. "
     "Return SKIP if the person is not clearly a professional footballer, if "
     "several people could match, if the evidence is weak, or if the person "
@@ -110,6 +113,8 @@ _PLAYER_ID_SYSTEM_PROMPT = (
 
 #: Reasoning models bill their "thinking" against the completion budget. A
 #: giveaway answer is capped at 48 tokens, which leaves nothing for the model to
+#: reason; the censored-player verification below gets a larger budget so a
+#: thinking model can still finish, and may answer in a sentence.
 #: think with, so answers came back empty and the bot looked like it had stalled.
 #: Give the thought process room without letting the visible answer grow.
 REASONING_HEADROOM_TOKENS = 256
@@ -1960,7 +1965,7 @@ class AIEngine:
                     system_prompt=_PLAYER_ID_SYSTEM_PROMPT,
                     user_prompt=user_prompt,
                     temperature=0.0,
-                    max_tokens=48,
+                    max_tokens=256,
                     image=image,
                     image_mime=image_mime,
                 )

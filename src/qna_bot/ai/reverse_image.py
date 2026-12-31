@@ -61,10 +61,17 @@ SERPAPI_IMAGE_URL = "https://serpapi.com/image"
 SERPAPI_SEARCH_URL = "https://serpapi.com/search.json"
 GOOGLE_LENS_UPLOAD_URL = "https://lens.google.com/upload"
 YANDEX_IMAGES_SEARCH_URL = "https://yandex.com.tr/images/search"
+TINEYE_RESULT_JSON_URL = "https://tineye.com/api/v1/result_json/"
+BAIDU_GRAPH_UPLOAD_URL = "https://graph.baidu.com/upload"
+BING_WEB_UPLOAD_URL = "https://www.bing.com/images/search?view=detailv2&iss=sbiupload"
+BING_WEB_KNOWLEDGE_URL = "https://www.bing.com/images/api/custom/knowledge"
 GOOGLE_VISION_MODEL = "web-detection"
 SERPAPI_MODEL = "google-lens"
 GOOGLE_LENS_MODEL = "google-lens"
 YANDEX_MODEL = "cbir"
+TINEYE_MODEL = "result-json"
+BAIDU_MODEL = "graph"
+BING_WEB_MODEL = "web-visual-search"
 
 #: SerpApi's Image API accepts at most 500 KB. Stay safely under it.
 SERPAPI_MAX_IMAGE_BYTES = 490_000
@@ -1181,6 +1188,423 @@ async def _serpapi_lens_search(
         return None
 
 
+def _slug_name_candidates(url: str, *, limit: int = 6) -> list[str]:
+    """Name-shaped candidates hidden in a result URL's slug.
+
+    Exact-copy engines (TinEye, Baidu) return page URLs rather than page
+    titles, and the slug usually carries the subject (".../bukayo-saka-
+    celebrates-goal.html"). Slug tokens are lowercase, so sliding 2-3
+    token windows are title-cased and shape-checked one by one.
+    """
+    tokens = [token for token in re.findall(r"[A-Za-z]+", urlparse(url or "").path) if len(token) >= 2]
+    out: list[str] = []
+    seen: set[str] = set()
+    for size in (2, 3):
+        for start in range(len(tokens) - size + 1):
+            candidate = " ".join(token.title() for token in tokens[start : start + size])
+            if not is_plausible_player_name(candidate):
+                continue
+            key = normalise_person_name(candidate)
+            if key and key not in seen:
+                seen.add(key)
+                out.append(candidate)
+                if len(out) >= limit:
+                    return out
+    return out
+
+
+def _parse_tineye_result_json(body: dict) -> ReverseImageResult:
+    """Exact-copy matches from TinEye's web result JSON."""
+    hits: list[ReverseImageHit] = []
+    pages: list[str] = []
+    matches = body.get("matches") if isinstance(body, dict) else None
+    if not isinstance(matches, list):
+        matches = []
+    for match in matches[:15]:
+        if not isinstance(match, dict):
+            continue
+        backlinks = match.get("backlinks")
+        first = (
+            backlinks[0]
+            if isinstance(backlinks, list) and backlinks and isinstance(backlinks[0], dict)
+            else {}
+        )
+        page_url = _clean_text(first.get("backlink") or match.get("url") or "")
+        image_url = _clean_text(first.get("url") or match.get("image_url") or "")
+        domain = _clean_text(match.get("domain"))
+        evidence = " ".join(part for part in (domain, page_url) if part)
+        if evidence:
+            pages.append(evidence)
+        seen: set[tuple[str, str]] = set()
+        for candidate in _slug_name_candidates(page_url) + _slug_name_candidates(image_url):
+            key = (normalise_person_name(candidate), "page_title")
+            if key[0] and key not in seen:
+                seen.add(key)
+                hits.append(ReverseImageHit(candidate, "page_title", evidence=evidence))
+    return ReverseImageResult(
+        provider="tineye_web",
+        model=TINEYE_MODEL,
+        hits=tuple(hits[:60]),
+        labels=(),
+        pages=tuple(dict.fromkeys(pages))[:20],
+    )
+
+
+async def _tineye_search(
+    image: bytes,
+    mime: str,
+    *,
+    client: httpx.AsyncClient,
+    timeout: float,
+) -> ReverseImageResult | None:
+    """Keyless TinEye web search: POST the file to its result-JSON endpoint."""
+    filename = "player.png" if (mime or "").lower().endswith("png") else "player.jpg"
+    try:
+        resp = await client.post(
+            TINEYE_RESULT_JSON_URL,
+            data={"sort": "score", "order": "desc", "page": "1"},
+            files={"image": (filename, image, mime or "image/jpeg")},
+            headers=_BROWSER_HEADERS,
+            timeout=timeout,
+        )
+    except Exception as exc:  # noqa: BLE001 - a failed lead must not break an answer
+        logger.warning("TinEye web search failed (%s)", type(exc).__name__)
+        return None
+    if resp.status_code != 200:
+        logger.warning("TinEye web search HTTP %s", resp.status_code)
+        return None
+    try:
+        body = resp.json()
+    except Exception:  # noqa: BLE001 - a non-JSON body carries no usable lead
+        logger.warning("TinEye web search returned a non-JSON body")
+        return None
+    result = _parse_tineye_result_json(body if isinstance(body, dict) else {})
+    if not result.hits:
+        logger.warning(
+            "TinEye web search returned no usable matches (page=%d chars)",
+            len(resp.text or ""),
+        )
+    return result
+
+
+def _baidu_card_data(page: str) -> list[dict]:
+    """The ``window.cardData`` card list embedded in a Baidu graph page."""
+    for script in re.findall(r"<script[^>]*>(.*?)</script>", page or "", re.DOTALL | re.IGNORECASE):
+        if "window.cardData" not in script:
+            continue
+        start = script.find("[")
+        end = script.rfind("]") + 1
+        if start < 0 or end <= start:
+            continue
+        try:
+            data = json.loads(script[start:end])
+        except Exception:  # noqa: BLE001 - a reshaped page is a miss, not an error
+            continue
+        if isinstance(data, list):
+            return [card for card in data if isinstance(card, dict)]
+    return []
+
+
+def _baidu_item_hits(
+    item: dict, hits: list[ReverseImageHit], pages: list[str], *, exact: bool = False
+) -> None:
+    title_raw = item.get("title")
+    if isinstance(title_raw, list):
+        title_raw = next((part for part in title_raw if isinstance(part, str)), "")
+    title = _clean_text(title_raw)
+    url = _clean_text(item.get("url") or item.get("fromUrl") or "")
+    evidence = " ".join(part for part in (title, url) if part)
+    if evidence:
+        pages.append(evidence)
+    seen: set[tuple[str, str]] = set()
+
+    def add(name: str, source: str) -> None:
+        key = (normalise_person_name(name), source)
+        if key[0] and key not in seen:
+            seen.add(key)
+            hits.append(ReverseImageHit(name, source, evidence=evidence))
+
+    clean = _clean_name(title)
+    if clean and is_plausible_player_name(clean):
+        add(clean, "page_title")
+        if exact:
+            add(clean, "entity")
+    for candidate in _proper_name_candidates(title):
+        add(candidate, "page_title")
+        if exact:
+            # An exact-copy page is strong evidence its title names the
+            # subject, so the candidate there counts as an entity lead.
+            add(candidate, "entity")
+    for candidate in _slug_name_candidates(url):
+        add(candidate, "page_title")
+
+
+async def _baidu_graph_search(
+    image: bytes,
+    mime: str,
+    *,
+    client: httpx.AsyncClient,
+    timeout: float,
+) -> ReverseImageResult | None:
+    """Keyless Baidu graph search: upload, then read the cardData page."""
+    filename = "player.png" if (mime or "").lower().endswith("png") else "player.jpg"
+    try:
+        upload = await client.post(
+            BAIDU_GRAPH_UPLOAD_URL,
+            headers={**_BROWSER_HEADERS, "Acs-Token": ""},
+            data={"from": "pc"},
+            files={"image": (filename, image, mime or "image/jpeg")},
+            timeout=timeout,
+        )
+        if upload.status_code != 200:
+            logger.warning("Baidu graph upload HTTP %s", upload.status_code)
+            return None
+        try:
+            body = upload.json()
+        except Exception:  # noqa: BLE001 - a non-JSON upload answer carries no lead
+            logger.warning("Baidu graph upload returned a non-JSON body")
+            return None
+        data = body.get("data") if isinstance(body, dict) else None
+        data_url = data.get("url") if isinstance(data, dict) else None
+        if not isinstance(data_url, str) or not data_url:
+            logger.warning("Baidu graph upload carried no results URL")
+            return None
+        page = await client.get(data_url, headers=_BROWSER_HEADERS, timeout=timeout)
+        if page.status_code != 200:
+            logger.warning("Baidu graph results page HTTP %s", page.status_code)
+            return None
+    except Exception as exc:  # noqa: BLE001 - a failed lead must not break an answer
+        logger.warning("Baidu graph search failed (%s)", type(exc).__name__)
+        return None
+
+    hits: list[ReverseImageHit] = []
+    pages: list[str] = []
+    same_items: list[dict] = []
+    for card in _baidu_card_data(page.text):
+        card_name = card.get("cardName")
+        tpl = card.get("tplData") if isinstance(card.get("tplData"), dict) else {}
+        if card_name == "noresult":
+            return ReverseImageResult(
+                provider="baidu_graph", model=BAIDU_MODEL, hits=(), labels=(), pages=()
+            )
+        if card_name == "same":
+            items = tpl.get("list")
+            if isinstance(items, list):
+                same_items.extend(item for item in items if isinstance(item, dict))
+        elif card_name == "simipic":
+            first_url = tpl.get("firstUrl")
+            if isinstance(first_url, str) and first_url:
+                try:
+                    resp = await client.get(
+                        httpx.URL("https://graph.baidu.com").join(first_url),
+                        headers=_BROWSER_HEADERS,
+                        timeout=timeout,
+                    )
+                    if resp.status_code == 200:
+                        payload = resp.json()
+                        inner = payload.get("data") if isinstance(payload, dict) else None
+                        items = inner.get("list") if isinstance(inner, dict) else None
+                        if isinstance(items, list):
+                            for item in items[:15]:
+                                if isinstance(item, dict):
+                                    _baidu_item_hits(item, hits, pages)
+                except Exception as exc:  # noqa: BLE001 - similar results are a bonus
+                    logger.warning("Baidu graph similar-results fetch failed (%s)", type(exc).__name__)
+    for item in same_items[:15]:
+        _baidu_item_hits(item, hits, pages, exact=True)
+
+    result = ReverseImageResult(
+        provider="baidu_graph",
+        model=BAIDU_MODEL,
+        hits=tuple(hits[:60]),
+        labels=(),
+        pages=tuple(dict.fromkeys(pages))[:20],
+    )
+    if not result.hits:
+        logger.warning("Baidu graph search returned no usable matches")
+    return result
+
+
+#: The XOR key Bing's web visual-search signature is encoded with. The
+#: knowledge endpoint refuses an unsigned request from an uploaded image;
+#: decoding the page's own signature the way the web client does is what
+#: lets the follow-up call through. (Same scheme PicImageSearch uses.)
+_BING_SIGNATURE_KEY = (
+    "AAAAC3NzaC1lZDI1NTE5AAAAIGd3gMN2v1KRLBGmotz7jbQYF8PaB+Jpe6iVf2YIeN5b"
+)
+
+
+def _bing_decrypt_signature(raw: str) -> str:
+    """Decode a Bing image signature (``version|encrypted|timestamp``)."""
+    parts = (raw or "").split("|")
+    if len(parts) != 3:
+        return raw
+    version, encrypted, timestamp = parts
+    try:
+        decoded = base64.b64decode(encrypted)
+        chars = [
+            chr((byte ^ ord(_BING_SIGNATURE_KEY[index % len(_BING_SIGNATURE_KEY)])) - 3)
+            for index, byte in enumerate(decoded)
+        ]
+    except Exception:  # noqa: BLE001 - an undecodable signature is sent as-is
+        return raw
+    return f"{version}|{''.join(chars)}|{timestamp}"
+
+
+def _parse_bing_web_knowledge(body: dict) -> ReverseImageResult:
+    """Tags/actions from Bing's web knowledge endpoint (the old API shape)."""
+    hits: list[ReverseImageHit] = []
+    labels: list[str] = []
+    pages: list[str] = []
+
+    tags = body.get("tags") if isinstance(body, dict) else None
+    for tag in tags or []:
+        if not isinstance(tag, dict):
+            continue
+        for action in tag.get("actions") or []:
+            if not isinstance(action, dict):
+                continue
+            action_type = str(action.get("actionType") or "")
+            data = action.get("data") if isinstance(action.get("data"), dict) else {}
+
+            if action_type == "Entity":
+                name = _clean_name(
+                    data.get("name") or action.get("displayName") or tag.get("displayName")
+                )
+                evidence = _clean_text(data.get("description") or name)
+                if name:
+                    hits.append(ReverseImageHit(name, "entity", evidence=evidence))
+                continue
+
+            if action_type == "BestRepresentativeQuery":
+                query = _clean_text(action.get("displayName"))
+                if query:
+                    labels.append(query)
+                    for candidate in _proper_name_candidates(query):
+                        hits.append(ReverseImageHit(candidate, "best_query", evidence=query))
+                continue
+
+            values = data.get("value") if isinstance(data.get("value"), list) else []
+            if action_type in ("PagesIncluding", "VisualSearch"):
+                source = "page_title" if action_type == "PagesIncluding" else "similar_name"
+                for item in values[:10]:
+                    if not isinstance(item, dict):
+                        continue
+                    title = _clean_text(item.get("name"))
+                    url = _clean_text(item.get("hostPageUrl") or item.get("contentUrl"))
+                    evidence = " ".join(part for part in (title, url) if part)
+                    if evidence:
+                        pages.append(evidence)
+                    for candidate in _proper_name_candidates(title):
+                        hits.append(ReverseImageHit(candidate, source, evidence=evidence))
+            elif action_type in ("RelatedSearches", "DocumentLevelSuggestions"):
+                for item in values[:10]:
+                    if not isinstance(item, dict):
+                        continue
+                    query = _clean_text(item.get("displayText") or item.get("text"))
+                    if query:
+                        labels.append(query)
+                        for candidate in _proper_name_candidates(query):
+                            hits.append(
+                                ReverseImageHit(candidate, "related_search", evidence=query)
+                            )
+
+    return ReverseImageResult(
+        provider="bing_web",
+        model=BING_WEB_MODEL,
+        hits=tuple(hits[:60]),
+        labels=tuple(dict.fromkeys(labels))[:10],
+        pages=tuple(dict.fromkeys(pages))[:20],
+    )
+
+
+async def _bing_web_search(
+    image: bytes,
+    mime: str,
+    *,
+    client: httpx.AsyncClient,
+    timeout: float,
+) -> ReverseImageResult | None:
+    """Keyless Bing web visual search: base64 upload, then knowledge call.
+
+    This is the flow bing.com's own visual-search page performs (the
+    keyed Azure API was retired in August 2025; the website still works):
+    upload the image for a BCID + session key + signature, then POST the
+    knowledge request that returns tags/actions JSON.
+    """
+    headers = {**_BROWSER_HEADERS, "Referer": "https://www.bing.com/images"}
+    try:
+        upload = await client.post(
+            BING_WEB_UPLOAD_URL,
+            data={"cbir": "sbi", "imageBin": base64.b64encode(image).decode("ascii")},
+            headers=headers,
+            timeout=timeout,
+        )
+        if upload.status_code != 200:
+            logger.warning("Bing web visual-search upload HTTP %s", upload.status_code)
+            return None
+        text = upload.text or ""
+        skey_match = re.search(r"skey=([^&\s\"']+)", text)
+        bcid_match = re.search(r"(bcid_[A-Za-z0-9.\-]+)", text)
+        if skey_match is None or bcid_match is None:
+            logger.warning(
+                "Bing web visual-search upload page carried no session/BCID "
+                "(status=%s, page=%d chars)",
+                upload.status_code,
+                len(text),
+            )
+            return None
+        bcid = bcid_match.group(1)
+        knowledge_headers = {
+            **headers,
+            "Referer": f"https://www.bing.com/images/search?insightsToken={bcid}",
+        }
+        signature_match = re.search(r"imageSignature&quot;:&quot;(.+?)&quot;", text) or re.search(
+            r'"imageSignature":"(.+?)"', text
+        )
+        if signature_match is not None:
+            knowledge_headers["X-Image-Knowledge-Signature"] = _bing_decrypt_signature(
+                signature_match.group(1)
+            )
+        resp = await client.post(
+            BING_WEB_KNOWLEDGE_URL,
+            params={
+                "rshighlight": "true",
+                "textDecorations": "true",
+                "internalFeatures": "similarproducts,share",
+                "nbl": "1",
+                "skey": skey_match.group(1),
+                "safeSearch": "off",
+                "mkt": "en-us",
+                "setLang": "en-us",
+                "iss": "SBIUPLOADGET",
+                "IID": "idpins",
+                "SFX": "1",
+                "insightsToken": bcid,
+            },
+            headers=knowledge_headers,
+            files={
+                "knowledgeRequest": (
+                    None,
+                    json.dumps({"imageInfo": {"imageInsightsToken": bcid, "source": "Gallery"}}),
+                    "application/json",
+                )
+            },
+            timeout=timeout,
+        )
+        if resp.status_code != 200:
+            logger.warning("Bing web knowledge request HTTP %s", resp.status_code)
+            return None
+        body = resp.json()
+    except Exception as exc:  # noqa: BLE001 - a failed lead must not break an answer
+        logger.warning("Bing web visual search failed (%s)", type(exc).__name__)
+        return None
+    result = _parse_bing_web_knowledge(body if isinstance(body, dict) else {})
+    if not result.hits:
+        logger.warning("Bing web visual search returned no usable leads")
+    return result
+
+
 async def reverse_image_search(
     image: bytes,
     mime: str,
@@ -1196,13 +1620,15 @@ async def reverse_image_search(
     250/month quota), SerpApi Google Lens when its key is saved (their
     proxies get past blocks that stop the direct upload, at the cost of
     speed), Google Cloud Vision Web Detection when its key is saved (the
-    official API; first 1,000/month free), then the keyless Yandex upload.
-    Bing Visual Search is not tried: Microsoft retired that API in
-    August 2025. A route returning no usable lead falls through to the
-    next; the first result with hits wins, and if none has hits the first
-    result itself is returned so labels/pages still reach the vision
-    check. The caller falls back to the ordinary vision path exactly as
-    before when this returns ``None``.
+    official API; first 1,000/month free), then the keyless routes that
+    need no account at all — TinEye (exact copies with backlink pages),
+    Baidu graph, Bing's website visual search (the keyed Azure API was
+    retired in August 2025; the website upload flow still runs), and
+    finally Yandex. A route returning no usable lead falls through to
+    the next; the first result with hits wins, and if none has hits the
+    first result itself is returned so labels/pages still reach the
+    vision check. The caller falls back to the ordinary vision path
+    exactly as before when this returns ``None``.
     """
     if not image:
         return None
@@ -1250,6 +1676,27 @@ async def reverse_image_search(
             )
             if hit is not None:
                 return hit
+
+        # Keyless routes that need no account and no saved key, on
+        # different networks and indexes than Lens: TinEye finds exact
+        # copies of the photo (its backlink pages name the subject in the
+        # slug), Baidu graph returns its own cardData result page, and
+        # Bing's website visual search returns the same tag/action JSON
+        # the retired API did — including Entity actions, which is how
+        # Bing names a recognised person. They run after the keyed routes
+        # because those are faster when present, and before Yandex
+        # because Yandex's captcha wall is the worst of the lot.
+        hit = await attempt(_tineye_search(image, mime, client=http, timeout=free_timeout))
+        if hit is not None:
+            return hit
+
+        hit = await attempt(_baidu_graph_search(image, mime, client=http, timeout=free_timeout))
+        if hit is not None:
+            return hit
+
+        hit = await attempt(_bing_web_search(image, mime, client=http, timeout=free_timeout))
+        if hit is not None:
+            return hit
 
         hit = await attempt(_yandex_search(image, mime, client=http, timeout=free_timeout))
         if hit is not None:
